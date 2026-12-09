@@ -1,1596 +1,1302 @@
+import math
 import os
+import random
 import shutil
-import uuid
-import hashlib
-import zlib
+import subprocess
+import sys
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import filedialog, messagebox, ttk
 
-import mysql.connector
-from PIL import Image, ImageDraw, ImageTk
+import fitz  # PyMuPDF untuk merender halaman PDF menjadi cover & pratinjau isi
+from PIL import Image, ImageTk
 
-# =========================
-# DIREKTORI FILE & FOTO
-# =========================
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PDF_DIR = os.path.join(BASE_DIR, "pdf_book")
-os.makedirs(PDF_DIR, exist_ok=True)
-
-DEFAULT_FOTO = os.path.join(BASE_DIR, "profil.png")
-foto_profil_tk = None  # menyimpan referensi gambar agar tidak terhapus garbage collector
-
-# =========================
-# KONFIGURASI DATABASE (XAMPP)
-# =========================
-DB_CONFIG = {
-    "host": "localhost",
-    "user": "root",
-    "password": "",          # default XAMPP: kosong
-    "database": "db_book",
-    # "port": 3306,          # aktifkan kalau port MySQL di XAMPP berbeda
-}
-
-# =========================
-# PALET WARNA TEMA UTAMA
-# =========================
-BG_UTAMA = "#eef2f6"
-BG_KARTU = "#ffffff"
-BG_SHADOW = "#d8dee9"
-BORDER_HALUS = "#e2e8f0"
-NAVY_GELAP = "#0f172a"
-NAVY_SEDANG = "#1e293b"
-BIRU_UTAMA = "#2563eb"
-BIRU_HOVER = "#1d4ed8"
-TEKS_GELAP = "#0f172a"
-TEKS_ABU = "#64748b"
-INPUT_BG = "#f8fafc"
-MERAH_UTAMA = "#ef4444"
-MERAH_HOVER = "#dc2626"
-HIJAU_UTAMA = "#10b981"
-HIJAU_HOVER = "#059669"
+from database import Database
 
 
-def koneksi():
-    return mysql.connector.connect(**DB_CONFIG)
+PDF_DIR = "uploads_pdf"
+COVER_DIR = "covers"
 
 
-def hash_pw(teks):
-    return hashlib.sha256(teks.encode()).hexdigest()
+class EbookLibraryApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("E-Book Library")
+        self.root.geometry("1280x740")
+        self.root.minsize(1024, 650)
+        self.root.configure(bg="#eef2f6")
 
+        os.makedirs(PDF_DIR, exist_ok=True)
+        os.makedirs(COVER_DIR, exist_ok=True)
+        self.db = Database("ebook_library.db")
 
-def buat_avatar_bulat(path_gambar, ukuran=82):
-    """Memotong gambar persegi menjadi lingkaran rapi dengan anti-aliasing."""
-    if not os.path.exists(path_gambar):
-        return None
-    try:
-        img = Image.open(path_gambar).convert("RGBA")
-        lebar, tinggi = img.size
-        sisi = min(lebar, tinggi)
-        kiri = (lebar - sisi) // 2
-        atas = 0 if tinggi > lebar else (tinggi - sisi) // 2
-        img = img.crop((kiri, atas, kiri + sisi, atas + sisi))
+        # State aplikasi
+        self.current_user = None
+        self.active_tab = "Beranda"
+        self.selected_book_id = None
+        self.selected_pdf_source = ""
+        self.active_category = "Semua"
+        self.cover_refs = []
+        self.nav_buttons = {}
+        self.login_anim_id = None
 
-        besar = ukuran * 4
-        img = img.resize((besar, besar), Image.Resampling.LANCZOS)
+        # Container utama yang berganti antara Login & Aplikasi Utama
+        self.root_container = tk.Frame(self.root, bg="#eef2f6")
+        self.root_container.pack(fill="both", expand=True)
 
-        mask = Image.new("L", (besar, besar), 0)
-        draw = ImageDraw.Draw(mask)
-        draw.ellipse((0, 0, besar, besar), fill=255)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.show_login_page()
 
-        hasil = Image.new("RGBA", (besar, besar), (0, 0, 0, 0))
-        hasil.paste(img, (0, 0), mask=mask)
-        hasil = hasil.resize((ukuran, ukuran), Image.Resampling.LANCZOS)
-        return ImageTk.PhotoImage(hasil)
-    except Exception:
-        return None
+    def _on_mousewheel(self, event):
+        if hasattr(self, "canvas") and self.canvas.winfo_exists():
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
+    def stop_login_animation(self):
+        if self.login_anim_id is not None:
+            try:
+                self.root.after_cancel(self.login_anim_id)
+            except Exception:
+                pass
+            self.login_anim_id = None
 
-def gaya_tombol(btn, bg_normal, bg_hover, fg="white"):
-    """Memberikan efek hover halus pada tombol Tkinter."""
-    btn.config(
-        bg=bg_normal,
-        fg=fg,
-        activebackground=bg_hover,
-        activeforeground=fg,
-        bd=0,
-        cursor="hand2",
-    )
-    btn.bind("<Enter>", lambda e: btn.config(bg=bg_hover))
-    btn.bind("<Leave>", lambda e: btn.config(bg=bg_normal))
+    def clear_root(self):
+        self.stop_login_animation()
+        for w in self.root_container.winfo_children():
+            w.destroy()
 
+    # ================= HALAMAN LOGIN & REGISTER BERANIMASI =================
+    def show_login_page(self, register_mode=False):
+        self.clear_root()
+        self.current_user = None
 
-def buat_entry_modern(parent, show=""):
-    """Membuat kotak input dengan border halus dan padding rapi."""
-    wrap = tk.Frame(
-        parent,
-        bg=INPUT_BG,
-        highlightbackground="#cbd5e1",
-        highlightthickness=1,
-    )
-    ent = tk.Entry(
-        wrap,
-        bg=INPUT_BG,
-        fg=TEKS_GELAP,
-        font=("Segoe UI", 10),
-        bd=0,
-        show=show,
-        insertbackground=TEKS_GELAP,
-    )
-    ent.pack(fill="x", padx=10, pady=7)
-    ent.bind(
-        "<FocusIn>",
-        lambda e: wrap.config(highlightbackground=BIRU_UTAMA, highlightthickness=2),
-    )
-    ent.bind(
-        "<FocusOut>",
-        lambda e: wrap.config(highlightbackground="#cbd5e1", highlightthickness=1),
-    )
-    return wrap, ent
+        wrapper = tk.Frame(self.root_container, bg="#0f172a")
+        wrapper.pack(fill="both", expand=True)
 
+        # ---- PANEL KIRI: KANVAS VISUAL & ANIMASI ----
+        hero_canvas = tk.Canvas(wrapper, bg="#0b1120", highlightthickness=0)
+        hero_canvas.pack(side="left", fill="both", expand=True)
 
-# =========================
-# FUNGSI DATABASE
-# =========================
-def cek_login(username, password):
-    """Kembalikan data user (dict) kalau cocok, None kalau tidak."""
-    db = koneksi()
-    cur = db.cursor(dictionary=True)
-    try:
-        cur.execute(
-            "SELECT id, username, nama_lengkap, role FROM users "
-            "WHERE username = %s AND password = %s",
-            (username, hash_pw(password)),
+        # ---- PANEL KANAN: FORM LOGIN / REGISTER ----
+        right_panel = tk.Frame(wrapper, bg="#f8fafc", width=500)
+        right_panel.pack(side="right", fill="y")
+        right_panel.pack_propagate(False)
+
+        card = tk.Frame(
+            right_panel, bg="white", padx=38, pady=34,
+            highlightthickness=1, highlightbackground="#e2e8f0"
         )
-        return cur.fetchone()
-    finally:
-        cur.close()
-        db.close()
+        card.place(relx=0.5, rely=0.5, anchor="center", width=410)
 
-
-def simpan_user(username, nama, password):
-    """Akun baru selalu berole 'user'."""
-    db = koneksi()
-    cur = db.cursor()
-    try:
-        cur.execute(
-            "INSERT INTO users (username, password, nama_lengkap, role) "
-            "VALUES (%s, %s, %s, 'user')",
-            (username, hash_pw(password), nama),
+        badge = tk.Label(
+            card,
+            text="✨ REGISTRASI ANGGOTA" if register_mode else "🔐 PORTAL PERPUSTAKAAN DIGITAL",
+            bg="#eff6ff", fg="#1d4ed8", font=("Segoe UI", 8, "bold"),
+            padx=10, pady=4
         )
-        db.commit()
-    finally:
-        cur.close()
-        db.close()
+        badge.pack(anchor="w", pady=(0, 10))
 
-
-def ambil_book(keyword="", kategori=""):
-    """Ambil buku; kategori kosong = semua kategori."""
-    db = koneksi()
-    cur = db.cursor()
-    try:
-        like = f"%{keyword}%"
-        cur.execute(
-            "SELECT id, judul, penulis, kategori, tahun, file_pdf FROM book "
-            "WHERE (judul LIKE %s OR penulis LIKE %s OR kategori LIKE %s) "
-            "AND (%s = '' OR kategori = %s) "
-            "ORDER BY judul",
-            (like, like, like, kategori, kategori),
-        )
-        return cur.fetchall()
-    finally:
-        cur.close()
-        db.close()
-
-
-def ambil_kategori():
-    """Daftar kategori unik untuk tombol filter."""
-    db = koneksi()
-    cur = db.cursor()
-    try:
-        cur.execute(
-            "SELECT DISTINCT kategori FROM book "
-            "WHERE kategori IS NOT NULL AND kategori <> '' "
-            "ORDER BY kategori"
-        )
-        return [baris[0] for baris in cur.fetchall()]
-    finally:
-        cur.close()
-        db.close()
-
-
-def tambah_book(judul, penulis, kategori, tahun, file_pdf):
-    db = koneksi()
-    cur = db.cursor()
-    try:
-        cur.execute(
-            "INSERT INTO book (judul, penulis, kategori, tahun, file_pdf) "
-            "VALUES (%s, %s, %s, %s, %s)",
-            (judul, penulis, kategori, tahun, file_pdf),
-        )
-        db.commit()
-    finally:
-        cur.close()
-        db.close()
-
-
-def ubah_book(id_book, judul, penulis, kategori, tahun, file_pdf):
-    """Memperbarui data e-book yang dipilih admin."""
-    db = koneksi()
-    cur = db.cursor()
-    try:
-        cur.execute(
-            "UPDATE book SET judul=%s, penulis=%s, kategori=%s, tahun=%s, file_pdf=%s "
-            "WHERE id=%s",
-            (judul, penulis, kategori, tahun, file_pdf, id_book),
-        )
-        db.commit()
-    finally:
-        cur.close()
-        db.close()
-
-
-def ambil_file_pdf(id_book):
-    db = koneksi()
-    cur = db.cursor()
-    try:
-        cur.execute("SELECT file_pdf FROM book WHERE id = %s", (id_book,))
-        baris = cur.fetchone()
-        return baris[0] if baris else None
-    finally:
-        cur.close()
-        db.close()
-
-
-def hapus_book(id_book):
-    db = koneksi()
-    cur = db.cursor()
-    try:
-        cur.execute("DELETE FROM book WHERE id = %s", (id_book,))
-        db.commit()
-    finally:
-        cur.close()
-        db.close()
-
-
-# =========================
-# STATUS SESI
-# =========================
-sesi = {"id": None, "username": None, "nama": None, "role": None}
-halaman_aktif = "Beranda"
-
-# =========================
-# JENDELA UTAMA
-# =========================
-root = tk.Tk()
-root.title("E-Book Library")
-root.geometry("860x620")
-root.minsize(780, 560)
-root.config(bg=BG_UTAMA)
-
-# =========================================================
-# FRAME LOGIN (TEMA MODERN CARD)
-# =========================================================
-login_frame = tk.Frame(root, bg=BG_UTAMA)
-login_frame.place(relwidth=1, relheight=1)
-
-shadow_login = tk.Frame(login_frame, bg=BG_SHADOW)
-shadow_login.place(relx=0.505, rely=0.508, anchor="center", width=390, height=430)
-
-card_login = tk.Frame(
-    login_frame,
-    bg=BG_KARTU,
-    highlightbackground=BORDER_HALUS,
-    highlightthickness=1,
-)
-card_login.place(relx=0.5, rely=0.5, anchor="center", width=390, height=430)
-
-banner_login = tk.Canvas(
-    card_login, width=390, height=96, bg=BG_KARTU, highlightthickness=0
-)
-banner_login.pack(fill="x")
-banner_login.create_rectangle(0, 0, 390, 92, fill=NAVY_GELAP, outline="")
-banner_login.create_rectangle(0, 92, 390, 96, fill=BIRU_UTAMA, outline="")
-banner_login.create_oval(-30, -30, 85, 85, fill=NAVY_SEDANG, outline="")
-banner_login.create_oval(310, 15, 420, 120, fill="#1e3a8a", outline="")
-banner_login.create_text(
-    195, 36, text="E-BOOK LIBRARY", fill="white", font=("Segoe UI", 15, "bold")
-)
-banner_login.create_text(
-    195,
-    62,
-    text="Masuk untuk mengakses koleksi buku digital",
-    fill="#94a3b8",
-    font=("Segoe UI", 9),
-)
-
-isi_login = tk.Frame(card_login, bg=BG_KARTU)
-isi_login.pack(fill="both", expand=True, padx=32, pady=18)
-
-tk.Label(
-    isi_login, text="Username", bg=BG_KARTU, fg=TEKS_ABU, font=("Segoe UI", 9, "bold")
-).pack(anchor="w", pady=(2, 4))
-wrap_user, entry_user = buat_entry_modern(isi_login)
-wrap_user.pack(fill="x")
-
-tk.Label(
-    isi_login, text="Password", bg=BG_KARTU, fg=TEKS_ABU, font=("Segoe UI", 9, "bold")
-).pack(anchor="w", pady=(12, 4))
-wrap_pass, entry_pass = buat_entry_modern(isi_login, show="*")
-wrap_pass.pack(fill="x")
-
-var_lihat = tk.BooleanVar()
-
-
-def toggle_password():
-    entry_pass.config(show="" if var_lihat.get() else "*")
-
-
-tk.Checkbutton(
-    isi_login,
-    text="Tampilkan password",
-    variable=var_lihat,
-    command=toggle_password,
-    bg=BG_KARTU,
-    fg=TEKS_ABU,
-    activebackground=BG_KARTU,
-    font=("Segoe UI", 9),
-    cursor="hand2",
-).pack(anchor="w", pady=(8, 14))
-
-btn_login = tk.Button(
-    isi_login, text="Masuk ke Aplikasi", font=("Segoe UI", 10, "bold"), pady=9
-)
-gaya_tombol(btn_login, BIRU_UTAMA, BIRU_HOVER)
-btn_login.pack(fill="x")
-
-baris_ke_daftar = tk.Frame(isi_login, bg=BG_KARTU)
-baris_ke_daftar.pack(pady=(14, 0))
-tk.Label(
-    baris_ke_daftar,
-    text="Belum punya akun?",
-    bg=BG_KARTU,
-    fg=TEKS_ABU,
-    font=("Segoe UI", 9),
-).pack(side="left")
-btn_ke_daftar = tk.Button(
-    baris_ke_daftar,
-    text="Daftar sekarang",
-    bg=BG_KARTU,
-    fg=BIRU_UTAMA,
-    activebackground=BG_KARTU,
-    activeforeground=BIRU_HOVER,
-    font=("Segoe UI", 9, "bold"),
-    bd=0,
-    cursor="hand2",
-)
-btn_ke_daftar.pack(side="left", padx=4)
-
-# =========================================================
-# FRAME DAFTAR / REGISTRASI (TEMA MODERN CARD)
-# =========================================================
-daftar_frame = tk.Frame(root, bg=BG_UTAMA)
-daftar_frame.place(relwidth=1, relheight=1)
-
-shadow_daftar = tk.Frame(daftar_frame, bg=BG_SHADOW)
-shadow_daftar.place(relx=0.505, rely=0.508, anchor="center", width=410, height=510)
-
-card_daftar = tk.Frame(
-    daftar_frame,
-    bg=BG_KARTU,
-    highlightbackground=BORDER_HALUS,
-    highlightthickness=1,
-)
-card_daftar.place(relx=0.5, rely=0.5, anchor="center", width=410, height=510)
-
-banner_daftar = tk.Canvas(
-    card_daftar, width=410, height=84, bg=BG_KARTU, highlightthickness=0
-)
-banner_daftar.pack(fill="x")
-banner_daftar.create_rectangle(0, 0, 410, 80, fill=NAVY_GELAP, outline="")
-banner_daftar.create_rectangle(0, 80, 410, 84, fill=BIRU_UTAMA, outline="")
-banner_daftar.create_oval(-25, -25, 75, 75, fill=NAVY_SEDANG, outline="")
-banner_daftar.create_text(
-    205, 30, text="BUAT AKUN BARU", fill="white", font=("Segoe UI", 14, "bold")
-)
-banner_daftar.create_text(
-    205,
-    54,
-    text="Lengkapi data di bawah untuk mendaftar",
-    fill="#94a3b8",
-    font=("Segoe UI", 9),
-)
-
-isi_daftar = tk.Frame(card_daftar, bg=BG_KARTU)
-isi_daftar.pack(fill="both", expand=True, padx=32, pady=14)
-
-tk.Label(
-    isi_daftar,
-    text="Nama Lengkap",
-    bg=BG_KARTU,
-    fg=TEKS_ABU,
-    font=("Segoe UI", 9, "bold"),
-).pack(anchor="w", pady=(2, 3))
-w_reg_nama, reg_nama = buat_entry_modern(isi_daftar)
-w_reg_nama.pack(fill="x")
-
-tk.Label(
-    isi_daftar, text="Username", bg=BG_KARTU, fg=TEKS_ABU, font=("Segoe UI", 9, "bold")
-).pack(anchor="w", pady=(8, 3))
-w_reg_user, reg_user = buat_entry_modern(isi_daftar)
-w_reg_user.pack(fill="x")
-
-tk.Label(
-    isi_daftar,
-    text="Password (min. 6 karakter)",
-    bg=BG_KARTU,
-    fg=TEKS_ABU,
-    font=("Segoe UI", 9, "bold"),
-).pack(anchor="w", pady=(8, 3))
-w_reg_pass, reg_pass = buat_entry_modern(isi_daftar, show="*")
-w_reg_pass.pack(fill="x")
-
-tk.Label(
-    isi_daftar,
-    text="Ulangi Password",
-    bg=BG_KARTU,
-    fg=TEKS_ABU,
-    font=("Segoe UI", 9, "bold"),
-).pack(anchor="w", pady=(8, 3))
-w_reg_pass2, reg_pass2 = buat_entry_modern(isi_daftar, show="*")
-w_reg_pass2.pack(fill="x")
-
-btn_daftar = tk.Button(
-    isi_daftar, text="Daftar Akun", font=("Segoe UI", 10, "bold"), pady=9
-)
-gaya_tombol(btn_daftar, BIRU_UTAMA, BIRU_HOVER)
-btn_daftar.pack(fill="x", pady=(16, 8))
-
-btn_ke_login = tk.Button(
-    isi_daftar,
-    text="← Kembali ke Halaman Login",
-    bg=BG_KARTU,
-    fg=TEKS_ABU,
-    activebackground=BG_KARTU,
-    activeforeground=TEKS_GELAP,
-    font=("Segoe UI", 9, "bold"),
-    bd=0,
-    cursor="hand2",
-)
-btn_ke_login.pack()
-
-# =========================================================
-# FRAME APLIKASI (NAVBAR + HALAMAN)
-# =========================================================
-app_frame = tk.Frame(root, bg=BG_UTAMA)
-app_frame.place(relwidth=1, relheight=1)
-
-# Navbar Modern Gelap dengan Aksen Biru
-navbar = tk.Frame(app_frame, bg=NAVY_GELAP, height=54)
-navbar.pack(side="top", fill="x")
-navbar.pack_propagate(False)
-
-tk.Frame(app_frame, bg=BIRU_UTAMA, height=3).pack(side="top", fill="x")
-
-brand_box = tk.Frame(navbar, bg=NAVY_GELAP)
-brand_box.pack(side="left", padx=(18, 24))
-tk.Label(
-    brand_box,
-    text="📚 E-BOOK",
-    bg=NAVY_GELAP,
-    fg="white",
-    font=("Segoe UI", 13, "bold"),
-).pack(side="left")
-
-konten = tk.Frame(app_frame, bg=BG_UTAMA)
-konten.pack(fill="both", expand=True)
-
-menu_list = ("Beranda", "Koleksi", "Account")
-halaman = {}
-for nama in menu_list:
-    f = tk.Frame(konten, bg=BG_UTAMA)
-    f.place(relwidth=1, relheight=1)
-    halaman[nama] = f
-
-# =========================================================
-# ----- HALAMAN BERANDA (SELARAS TEMA KARTU) -----
-# =========================================================
-shadow_beranda = tk.Frame(halaman["Beranda"], bg=BG_SHADOW)
-shadow_beranda.place(relx=0.504, rely=0.486, anchor="center", width=560, height=340)
-
-card_beranda = tk.Frame(
-    halaman["Beranda"],
-    bg=BG_KARTU,
-    highlightbackground=BORDER_HALUS,
-    highlightthickness=1,
-)
-card_beranda.place(relx=0.5, rely=0.48, anchor="center", width=560, height=340)
-
-banner_beranda = tk.Canvas(
-    card_beranda, width=560, height=110, bg=BG_KARTU, highlightthickness=0
-)
-banner_beranda.pack(fill="x")
-banner_beranda.create_rectangle(0, 0, 560, 106, fill=NAVY_GELAP, outline="")
-banner_beranda.create_rectangle(0, 106, 560, 110, fill=BIRU_UTAMA, outline="")
-banner_beranda.create_oval(-35, -35, 110, 110, fill=NAVY_SEDANG, outline="")
-banner_beranda.create_oval(455, 10, 595, 145, fill="#1e3a8a", outline="")
-banner_beranda.create_text(
-    280,
-    34,
-    text="BERANDA PERPUSTAKAAN DIGITAL",
-    fill="#93c5fd",
-    font=("Segoe UI", 9, "bold"),
-)
-sapaan_canvas_id = banner_beranda.create_text(
-    280,
-    68,
-    text="Selamat datang!",
-    fill="white",
-    font=("Segoe UI", 17, "bold"),
-)
-
-isi_beranda = tk.Frame(card_beranda, bg=BG_KARTU)
-isi_beranda.pack(fill="both", expand=True, padx=32, pady=20)
-
-tk.Label(
-    isi_beranda,
-    text="Jelajahi ribuan koleksi e-book pilihan, baca langsung dalam format PDF,\n"
-    "dan kelola profil akun Anda dengan mudah dalam satu aplikasi.",
-    bg=BG_KARTU,
-    fg=TEKS_ABU,
-    font=("Segoe UI", 10),
-    justify="center",
-).pack(pady=(4, 18))
-
-# Ringkasan Statistik Cepat di Beranda
-stat_bar = tk.Frame(isi_beranda, bg=BG_KARTU)
-stat_bar.pack(fill="x", pady=(0, 18))
-stat_bar.columnconfigure((0, 1), weight=1)
-
-box_stat1 = tk.Frame(
-    stat_bar, bg=INPUT_BG, highlightbackground=BORDER_HALUS, highlightthickness=1
-)
-box_stat1.grid(row=0, column=0, sticky="ew", padx=(0, 8), ipady=8)
-lbl_total_buku = tk.Label(
-    box_stat1, text="0", bg=INPUT_BG, fg=BIRU_UTAMA, font=("Segoe UI", 16, "bold")
-)
-lbl_total_buku.pack()
-tk.Label(
-    box_stat1, text="Total Koleksi E-book", bg=INPUT_BG, fg=TEKS_ABU, font=("Segoe UI", 8)
-).pack()
-
-box_stat2 = tk.Frame(
-    stat_bar, bg=INPUT_BG, highlightbackground=BORDER_HALUS, highlightthickness=1
-)
-box_stat2.grid(row=0, column=1, sticky="ew", padx=(8, 0), ipady=8)
-lbl_total_kat = tk.Label(
-    box_stat2, text="0", bg=INPUT_BG, fg=NAVY_GELAP, font=("Segoe UI", 16, "bold")
-)
-lbl_total_kat.pack()
-tk.Label(
-    box_stat2, text="Kategori Tersedia", bg=INPUT_BG, fg=TEKS_ABU, font=("Segoe UI", 8)
-).pack()
-
-btn_mulai_baca = tk.Button(
-    isi_beranda,
-    text="Buka Koleksi E-book →",
-    font=("Segoe UI", 10, "bold"),
-    padx=22,
-    pady=9,
-)
-gaya_tombol(btn_mulai_baca, BIRU_UTAMA, BIRU_HOVER)
-btn_mulai_baca.pack()
-
-# =========================================================
-# ----- HALAMAN KOLEKSI (KARTU BUKU MODERN + ADMIN) -----
-# =========================================================
-WARNA_LATAR = BG_UTAMA
-WARNA_BORDER = BORDER_HALUS
-WARNA_PILIH = BIRU_UTAMA
-LEBAR_KARTU = 170
-TINGGI_KARTU = 200
-TINGGI_COVER = 102
-JARAK = 10
-
-PALET_COVER = [
-    ("#dbeafe", "#1e3a8a"),  # biru
-    ("#e0e7ff", "#312e81"),  # indigo
-    ("#d1fae5", "#064e3b"),  # emerald
-    ("#fef3c7", "#78350f"),  # amber
-    ("#fce7f3", "#831843"),  # pink
-    ("#e0f2fe", "#0c4a6e"),  # sky
-    ("#ede9fe", "#4c1d95"),  # violet
-]
-
-kategori_aktif = {"nilai": ""}
-kartu_terpilih = {"id": None}
-daftar_kartu = []
-kartu_by_id = {}
-data_buku = {}
-kolom_aktif = [0]
-chip_tombol = {}
-
-# Header Koleksi & Pencarian dalam Kartu Rapi
-header_koleksi = tk.Frame(
-    halaman["Koleksi"],
-    bg=BG_KARTU,
-    highlightbackground=BORDER_HALUS,
-    highlightthickness=1,
-)
-header_koleksi.pack(fill="x", padx=14, pady=(12, 6))
-
-baris_atas_kol = tk.Frame(header_koleksi, bg=BG_KARTU)
-baris_atas_kol.pack(fill="x", padx=14, pady=(10, 6))
-
-tk.Label(
-    baris_atas_kol,
-    text="Koleksi E-book",
-    bg=BG_KARTU,
-    fg=TEKS_GELAP,
-    font=("Segoe UI", 15, "bold"),
-).pack(side="left")
-
-lbl_mode = tk.Label(
-    baris_atas_kol,
-    text="",
-    bg="#eff6ff",
-    fg=BIRU_HOVER,
-    font=("Segoe UI", 8, "bold"),
-    padx=10,
-    pady=3,
-)
-lbl_mode.pack(side="left", padx=12)
-
-# Kotak Cari + Tombol Aksi di sisi kanan header
-bar_cari = tk.Frame(baris_atas_kol, bg=BG_KARTU)
-bar_cari.pack(side="right")
-
-wrap_cari = tk.Frame(
-    bar_cari, bg=INPUT_BG, highlightbackground="#cbd5e1", highlightthickness=1
-)
-wrap_cari.pack(side="left", padx=(0, 6))
-entry_cari = tk.Entry(
-    wrap_cari,
-    width=24,
-    bg=INPUT_BG,
-    fg=TEKS_GELAP,
-    font=("Segoe UI", 9),
-    bd=0,
-)
-entry_cari.pack(padx=8, pady=5)
-
-btn_cari = tk.Button(bar_cari, text="Cari", font=("Segoe UI", 9, "bold"), padx=12, pady=5)
-gaya_tombol(btn_cari, NAVY_GELAP, NAVY_SEDANG)
-btn_cari.pack(side="left", padx=(0, 6))
-
-btn_buka_pdf = tk.Button(
-    bar_cari, text="📖 Buka PDF", font=("Segoe UI", 9, "bold"), padx=12, pady=5
-)
-gaya_tombol(btn_buka_pdf, BIRU_UTAMA, BIRU_HOVER)
-btn_buka_pdf.pack(side="left")
-
-# Baris Filter Chip Kategori
-chip_bar = tk.Frame(header_koleksi, bg=BG_KARTU)
-chip_bar.pack(fill="x", padx=14, pady=(2, 10))
-lbl_jumlah = tk.Label(
-    chip_bar, text="", bg=BG_KARTU, fg=TEKS_ABU, font=("Segoe UI", 9, "bold")
-)
-lbl_jumlah.pack(side="right")
-chip_isi = tk.Frame(chip_bar, bg=BG_KARTU)
-chip_isi.pack(side="left")
-
-# Area Grid Kartu Buku
-area_kartu = tk.Frame(halaman["Koleksi"], bg=BG_UTAMA)
-area_kartu.pack(fill="both", expand=True, padx=14, pady=(2, 8))
-
-kanvas = tk.Canvas(
-    area_kartu, bg=WARNA_LATAR, highlightthickness=0, yscrollincrement=20
-)
-scroll = ttk.Scrollbar(area_kartu, orient="vertical", command=kanvas.yview)
-kanvas.configure(yscrollcommand=scroll.set)
-scroll.pack(side="right", fill="y")
-kanvas.pack(side="left", fill="both", expand=True)
-
-isi_kartu = tk.Frame(kanvas, bg=WARNA_LATAR)
-jendela_isi = kanvas.create_window((0, 0), window=isi_kartu, anchor="nw")
-
-# Panel Kelola E-book (Khusus Admin) dengan Tema Kartu Modern
-pdf_terpilih = {"path": None}
-
-form_admin = tk.Frame(
-    halaman["Koleksi"],
-    bg=BG_KARTU,
-    highlightbackground=BORDER_HALUS,
-    highlightthickness=1,
-)
-
-header_admin = tk.Frame(form_admin, bg=NAVY_GELAP, height=28)
-header_admin.pack(fill="x")
-header_admin.pack_propagate(False)
-tk.Label(
-    header_admin,
-    text="  ⚙ PANEL KELOLA E-BOOK (KHUSUS ADMIN)",
-    bg=NAVY_GELAP,
-    fg="white",
-    font=("Segoe UI", 8, "bold"),
-).pack(side="left", pady=4)
-
-grid_admin = tk.Frame(form_admin, bg=BG_KARTU)
-grid_admin.pack(fill="x", padx=12, pady=8)
-
-in_judul = tk.Entry(
-    grid_admin, width=24, bg=INPUT_BG, fg=TEKS_GELAP, font=("Segoe UI", 9), relief="solid", bd=1
-)
-in_penulis = tk.Entry(
-    grid_admin, width=16, bg=INPUT_BG, fg=TEKS_GELAP, font=("Segoe UI", 9), relief="solid", bd=1
-)
-in_kategori = ttk.Combobox(
-    grid_admin,
-    width=16,
-    values=("Self Improvement", "Novel"),
-    state="readonly",
-    font=("Segoe UI", 9),
-)
-in_tahun = tk.Entry(
-    grid_admin, width=7, bg=INPUT_BG, fg=TEKS_GELAP, font=("Segoe UI", 9), relief="solid", bd=1
-)
-
-for i, (teks, widget) in enumerate([
-    ("Judul Buku", in_judul),
-    ("Penulis", in_penulis),
-    ("Kategori", in_kategori),
-    ("Tahun", in_tahun),
-]):
-    tk.Label(
-        grid_admin, text=teks, bg=BG_KARTU, fg=TEKS_ABU, font=("Segoe UI", 8, "bold")
-    ).grid(row=0, column=i, padx=4, sticky="w")
-    widget.grid(row=1, column=i, padx=4, pady=(2, 6), ipady=3)
-
-btn_pilih_pdf = tk.Button(
-    grid_admin, text="📎 Pilih PDF", font=("Segoe UI", 8, "bold"), padx=10, pady=4
-)
-gaya_tombol(btn_pilih_pdf, "#e2e8f0", "#cbd5e1", fg=TEKS_GELAP)
-btn_pilih_pdf.grid(row=2, column=0, padx=4, pady=2, sticky="w")
-
-lbl_pdf = tk.Label(
-    grid_admin, text="Belum ada file PDF", bg=BG_KARTU, fg=TEKS_ABU, font=("Segoe UI", 8)
-)
-lbl_pdf.grid(row=2, column=1, columnspan=3, sticky="w", padx=4)
-
-btn_tambah_buku = tk.Button(
-    grid_admin, text="+ Tambah Buku", font=("Segoe UI", 9, "bold"), padx=12, pady=4
-)
-gaya_tombol(btn_tambah_buku, HIJAU_UTAMA, HIJAU_HOVER)
-btn_tambah_buku.grid(row=1, column=4, padx=6)
-
-btn_update_buku = tk.Button(
-    grid_admin, text="✏ Update Buku", font=("Segoe UI", 9, "bold"), padx=12, pady=4
-)
-gaya_tombol(btn_update_buku, BIRU_UTAMA, BIRU_HOVER)
-btn_update_buku.grid(row=2, column=4, padx=6, sticky="w")
-
-btn_hapus_buku = tk.Button(
-    grid_admin, text="🗑 Hapus Terpilih", font=("Segoe UI", 9, "bold"), padx=12, pady=4
-)
-gaya_tombol(btn_hapus_buku, MERAH_UTAMA, MERAH_HOVER)
-btn_hapus_buku.grid(row=2, column=5, padx=4, sticky="w")
-
-# =========================================================
-# ----- HALAMAN ACCOUNT (FOTO PROFIL + DESAIN ELEGAN) -----
-# =========================================================
-shadow_card = tk.Frame(halaman["Account"], bg=BG_SHADOW)
-shadow_card.place(relx=0.505, rely=0.508, anchor="center", width=430, height=390)
-
-card_account = tk.Frame(
-    halaman["Account"],
-    bg=BG_KARTU,
-    highlightbackground=BORDER_HALUS,
-    highlightthickness=1,
-)
-card_account.place(relx=0.5, rely=0.5, anchor="center", width=430, height=390)
-
-canvas_header = tk.Canvas(
-    card_account, width=430, height=136, bg=BG_KARTU, highlightthickness=0
-)
-canvas_header.pack(fill="x")
-
-canvas_header.create_rectangle(0, 0, 430, 90, fill=NAVY_GELAP, outline="")
-canvas_header.create_rectangle(0, 86, 430, 90, fill=BIRU_UTAMA, outline="")
-canvas_header.create_oval(-35, -35, 95, 95, fill=NAVY_SEDANG, outline="")
-canvas_header.create_oval(345, 10, 465, 130, fill="#1e3a8a", outline="")
-
-canvas_header.create_text(
-    215,
-    22,
-    text="PROFIL PENGGUNA",
-    fill="#94a3b8",
-    font=("Segoe UI", 9, "bold"),
-)
-
-canvas_header.create_oval(170, 40, 260, 130, fill="white", outline="")
-avatar_bg_id = canvas_header.create_oval(
-    174, 44, 256, 126, fill=BIRU_UTAMA, outline=""
-)
-avatar_text_id = canvas_header.create_text(
-    215, 85, text="?", fill="white", font=("Segoe UI", 24, "bold")
-)
-avatar_img_id = canvas_header.create_image(215, 85, image=None)
-
-
-def pasang_foto_profil(path_file):
-    """Memuat foto ke dalam avatar lingkaran; fallback ke inisial jika file tidak ada."""
-    global foto_profil_tk
-    img_bulat = buat_avatar_bulat(path_file, ukuran=82)
-    if img_bulat is not None:
-        foto_profil_tk = img_bulat
-        canvas_header.itemconfig(avatar_img_id, image=foto_profil_tk)
-        canvas_header.itemconfig(avatar_text_id, state="hidden")
-        canvas_header.itemconfig(avatar_bg_id, state="hidden")
-    else:
-        foto_profil_tk = None
-        canvas_header.itemconfig(avatar_img_id, image="")
-        canvas_header.itemconfig(avatar_text_id, state="normal")
-        canvas_header.itemconfig(avatar_bg_id, state="normal")
-
-
-def pilih_foto_baru():
-    file_dipilih = filedialog.askopenfilename(
-        title="Pilih Foto Profil",
-        filetypes=[("File Gambar", "*.png *.jpg *.jpeg *.webp *.bmp")],
-    )
-    if file_dipilih:
-        pasang_foto_profil(file_dipilih)
-
-
-pasang_foto_profil(DEFAULT_FOTO)
-
-lbl_nama_utama = tk.Label(
-    card_account,
-    text="Nama Pengguna",
-    bg=BG_KARTU,
-    fg=TEKS_GELAP,
-    font=("Segoe UI", 16, "bold"),
-)
-lbl_nama_utama.pack(pady=(0, 4))
-
-lbl_role_badge = tk.Label(
-    card_account,
-    text="● USER",
-    bg="#eff6ff",
-    fg=BIRU_HOVER,
-    font=("Segoe UI", 8, "bold"),
-    padx=12,
-    pady=3,
-)
-lbl_role_badge.pack(pady=(0, 12))
-
-info_box = tk.Frame(
-    card_account,
-    bg=INPUT_BG,
-    highlightbackground=BORDER_HALUS,
-    highlightthickness=1,
-)
-info_box.pack(fill="x", padx=32, pady=4)
-info_box.columnconfigure(1, weight=1)
-
-tk.Label(
-    info_box,
-    text="Nama Lengkap",
-    bg=INPUT_BG,
-    fg=TEKS_ABU,
-    font=("Segoe UI", 9),
-).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 6))
-
-lbl_nama_val = tk.Label(
-    info_box,
-    text="-",
-    bg=INPUT_BG,
-    fg=TEKS_GELAP,
-    font=("Segoe UI", 10, "bold"),
-)
-lbl_nama_val.grid(row=0, column=1, sticky="e", padx=14, pady=(10, 6))
-
-tk.Frame(info_box, bg=BORDER_HALUS, height=1).grid(
-    row=1, column=0, columnspan=2, sticky="ew", padx=14
-)
-
-tk.Label(
-    info_box,
-    text="Username",
-    bg=INPUT_BG,
-    fg=TEKS_ABU,
-    font=("Segoe UI", 9),
-).grid(row=2, column=0, sticky="w", padx=14, pady=(6, 10))
-
-lbl_username_val = tk.Label(
-    info_box,
-    text="-",
-    bg=INPUT_BG,
-    fg=BIRU_UTAMA,
-    font=("Segoe UI", 10, "bold"),
-)
-lbl_username_val.grid(row=2, column=1, sticky="e", padx=14, pady=(6, 10))
-
-# =========================
-# FUNGSI KOLEKSI & NAVBAR
-# =========================
-tombol = {}
-
-
-def perbarui_statistik_beranda():
-    try:
-        semua_buku = ambil_book("", "")
-        semua_kat = ambil_kategori()
-        lbl_total_buku.config(text=str(len(semua_buku)))
-        lbl_total_kat.config(text=str(len(semua_kat)))
-    except mysql.connector.Error:
-        lbl_total_buku.config(text="-")
-        lbl_total_kat.config(text="-")
-
-
-def warna_kategori(kategori):
-    return PALET_COVER[zlib.crc32(str(kategori).lower().encode()) % len(PALET_COVER)]
-
-
-def potong(teks, n):
-    teks = "" if teks is None else str(teks)
-    return teks if len(teks) <= n else teks[: n - 1] + "…"
-
-
-def di_dalam(widget, induk):
-    return widget is not None and (
-        str(widget) == str(induk) or str(widget).startswith(str(induk) + ".")
-    )
-
-
-def semua_widget(w):
-    yield w
-    for anak in w.winfo_children():
-        yield from semua_widget(anak)
-
-
-def warna_border(id_book):
-    return WARNA_PILIH if kartu_terpilih["id"] == id_book else WARNA_BORDER
-
-
-def pilih_kartu(id_book):
-    sebelumnya = kartu_terpilih["id"]
-    kartu_terpilih["id"] = id_book
-    for id_lama in (sebelumnya, id_book):
-        kartu = kartu_by_id.get(id_lama)
-        if kartu is not None:
-            kartu.config(highlightbackground=warna_border(id_lama))
-
-    # Jika admin memilih kartu, data buku otomatis masuk ke form untuk diedit.
-    if sesi["role"] == "admin" and id_book in data_buku:
-        buku = data_buku[id_book]
-        for widget, nilai in zip(
-            (in_judul, in_penulis, in_tahun),
-            (buku[1], buku[2], buku[4]),
-        ):
-            widget.delete(0, "end")
-            widget.insert(0, "" if nilai is None else str(nilai))
-
-        in_kategori.set(buku[3] or "")
-        pdf_terpilih["path"] = None
-        lbl_pdf.config(text="PDF lama dipertahankan jika tidak memilih PDF baru", fg=TEKS_ABU)
-
-
-def buat_kartu(buku):
-    id_book, judul, penulis, kategori, tahun, file_pdf = buku
-    judul, penulis, kategori, tahun = [
-        "" if v is None else v for v in (judul, penulis, kategori, tahun)
-    ]
-    warna_bg, warna_fg = warna_kategori(kategori)
-
-    kartu = tk.Frame(
-        isi_kartu,
-        bg=BG_KARTU,
-        width=LEBAR_KARTU,
-        height=TINGGI_KARTU,
-        highlightthickness=2,
-        highlightbackground=warna_border(id_book),
-        cursor="hand2",
-    )
-    kartu.pack_propagate(False)
-
-    cover = tk.Frame(kartu, bg=warna_bg, height=TINGGI_COVER)
-    cover.pack(fill="x")
-    cover.pack_propagate(False)
-    tk.Label(
-        cover,
-        text=potong(judul, 58),
-        bg=warna_bg,
-        fg=warna_fg,
-        font=("Segoe UI", 10, "bold"),
-        wraplength=LEBAR_KARTU - 20,
-        justify="left",
-        anchor="sw",
-    ).pack(fill="both", expand=True, padx=10, pady=8)
-
-    info = tk.Frame(kartu, bg=BG_KARTU)
-    info.pack(fill="both", expand=True, padx=10, pady=7)
-    tk.Label(
-        info,
-        text=potong(penulis, 24),
-        bg=BG_KARTU,
-        fg=TEKS_ABU,
-        font=("Segoe UI", 8),
-        anchor="w",
-    ).pack(fill="x")
-
-    baris = tk.Frame(info, bg=BG_KARTU)
-    baris.pack(fill="x", pady=(6, 0))
-    if kategori:
         tk.Label(
-            baris,
-            text=potong(kategori, 13),
-            bg="#eff6ff",
-            fg=BIRU_HOVER,
-            font=("Segoe UI", 7, "bold"),
-            padx=6,
-            pady=1,
+            card,
+            text="Buat Akun Baru" if register_mode else "Selamat Datang Kembali",
+            bg="white", fg="#0f172a", font=("Segoe UI", 17, "bold")
+        ).pack(anchor="w")
+
+        tk.Label(
+            card,
+            text="Lengkapi data diri untuk mulai membaca e-book."
+            if register_mode else "Masuk untuk mengakses koleksi e-book & PDF.",
+            bg="white", fg="#64748b", font=("Segoe UI", 9)
+        ).pack(anchor="w", pady=(2, 18))
+
+        nama_var = tk.StringVar()
+        user_var = tk.StringVar()
+        pass_var = tk.StringVar()
+        show_pass = {"visible": False}
+
+        def create_styled_input(parent, label_text, var, is_password=False):
+            tk.Label(
+                parent, text=label_text, bg="white", fg="#334155",
+                font=("Segoe UI", 9, "bold")
+            ).pack(anchor="w")
+
+            box = tk.Frame(
+                parent, bg="#f8fafc",
+                highlightthickness=1, highlightbackground="#cbd5e1"
+            )
+            box.pack(fill="x", pady=(4, 12))
+
+            entry = tk.Entry(
+                box, textvariable=var, bg="#f8fafc", fg="#0f172a",
+                font=("Segoe UI", 10), bd=0, relief="flat",
+                show="•" if is_password else ""
+            )
+            entry.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+
+            def on_focus_in(_):
+                box.config(bg="white", highlightbackground="#2563eb", highlightthickness=2)
+                entry.config(bg="white")
+
+            def on_focus_out(_):
+                box.config(bg="#f8fafc", highlightbackground="#cbd5e1", highlightthickness=1)
+                entry.config(bg="#f8fafc")
+
+            entry.bind("<FocusIn>", on_focus_in)
+            entry.bind("<FocusOut>", on_focus_out)
+
+            if is_password:
+                def toggle_pw():
+                    show_pass["visible"] = not show_pass["visible"]
+                    entry.config(show="" if show_pass["visible"] else "•")
+                    eye_btn.config(text="Sembunyikan" if show_pass["visible"] else "Tampilkan")
+
+                eye_btn = tk.Button(
+                    box, text="Tampilkan", bg="#f8fafc", fg="#2563eb",
+                    activebackground="#f8fafc", font=("Segoe UI", 8, "bold"),
+                    bd=0, cursor="hand2", padx=8, command=toggle_pw
+                )
+                eye_btn.pack(side="right")
+
+            return entry
+
+        if register_mode:
+            nama_entry = create_styled_input(card, "Nama Lengkap", nama_var)
+            nama_entry.focus()
+
+        user_entry = create_styled_input(card, "Username", user_var)
+        if not register_mode:
+            user_entry.focus()
+
+        pass_entry = create_styled_input(card, "Password", pass_var, is_password=True)
+
+        status_lbl = tk.Label(card, text="", bg="white", fg="#dc2626", font=("Segoe UI", 8, "bold"))
+        status_lbl.pack(anchor="w", pady=(0, 6))
+
+        def shake_card(step=0):
+            if not card.winfo_exists():
+                return
+            offsets = [-10, 10, -8, 8, -5, 5, -2, 2, 0]
+            if step < len(offsets):
+                card.place_configure(relx=0.5, x=offsets[step])
+                self.root.after(28, lambda: shake_card(step + 1))
+            else:
+                card.place_configure(relx=0.5, x=0)
+
+        submit_btn = tk.Button(
+            card,
+            text="Daftar Sekarang" if register_mode else "Masuk ke Aplikasi →",
+            bg="#2563eb", fg="white", activebackground="#1d4ed8", activeforeground="white",
+            font=("Segoe UI", 10, "bold"), bd=0, pady=10, cursor="hand2"
+        )
+        submit_btn.pack(fill="x", pady=(2, 12))
+
+        submit_btn.bind("<Enter>", lambda e: submit_btn.config(bg="#1d4ed8"))
+        submit_btn.bind("<Leave>", lambda e: submit_btn.config(bg="#2563eb"))
+
+        def handle_submit(event=None):
+            u = user_var.get().strip()
+            p = pass_var.get().strip()
+            if register_mode:
+                n = nama_var.get().strip()
+                if not n or not u or not p:
+                    status_lbl.config(text="⚠ Semua kolom wajib diisi.", fg="#dc2626")
+                    shake_card()
+                    return
+                ok, msg = self.db.register_user(n, u, p, role="user")
+                if ok:
+                    messagebox.showinfo("Sukses", msg)
+                    self.show_login_page(register_mode=False)
+                else:
+                    status_lbl.config(text=f"⚠ {msg}", fg="#dc2626")
+                    shake_card()
+            else:
+                if not u or not p:
+                    status_lbl.config(text="⚠ Masukkan username dan password terlebih dahulu.", fg="#dc2626")
+                    shake_card()
+                    return
+                user_data = self.db.authenticate(u, p)
+                if user_data:
+                    status_lbl.config(text="✓ Login berhasil! Membuka koleksi...", fg="#16a34a")
+                    submit_btn.config(text="Memuat Koleksi...", bg="#16a34a", state="disabled")
+                    self.current_user = user_data
+                    self.root.after(320, lambda: self.show_main_app(initial_tab="Koleksi"))
+                else:
+                    status_lbl.config(text="⚠ Username atau password tidak cocok.", fg="#dc2626")
+                    shake_card()
+
+        submit_btn.config(command=handle_submit)
+        pass_entry.bind("<Return>", handle_submit)
+
+        toggle_row = tk.Frame(card, bg="white")
+        toggle_row.pack(fill="x")
+        tk.Label(
+            toggle_row,
+            text="Sudah punya akun?" if register_mode else "Belum punya akun?",
+            bg="white", fg="#64748b", font=("Segoe UI", 9)
         ).pack(side="left")
-    tk.Label(
-        baris, text=tahun, bg=BG_KARTU, fg=TEKS_ABU, font=("Segoe UI", 8)
-    ).pack(side="right")
 
-    tk.Label(
-        info,
-        text="● PDF Tersedia" if file_pdf else "○ Belum ada PDF",
-        bg=BG_KARTU,
-        fg=HIJAU_HOVER if file_pdf else "#94a3b8",
-        font=("Segoe UI", 8, "bold" if file_pdf else "normal"),
-        anchor="w",
-    ).pack(fill="x", pady=(6, 0))
+        tk.Button(
+            toggle_row,
+            text="Login di sini" if register_mode else "Daftar baru",
+            bg="white", fg="#2563eb", activebackground="white",
+            font=("Segoe UI", 9, "bold"), bd=0, cursor="hand2",
+            command=lambda: self.show_login_page(register_mode=not register_mode)
+        ).pack(side="left", padx=4)
 
-    def masuk(e):
-        if kartu_terpilih["id"] != id_book:
-            kartu.config(highlightbackground="#93c5fd")
+        # ---- ANIMASI PARTIKEL, PULSE & TYPEWRITER DI KANVAS KIRI ----
+        random.seed(42)
+        orbs = []
+        palette = ["#1d4ed8", "#2563eb", "#0284c7", "#4f46e5", "#0ea5e9"]
+        for i in range(14):
+            orbs.append({
+                "x": random.uniform(40, 720),
+                "y": random.uniform(40, 700),
+                "r": random.uniform(18, 65),
+                "speed_y": random.uniform(0.35, 0.9),
+                "phase": random.uniform(0, math.tau),
+                "color": palette[i % len(palette)],
+            })
 
-    def keluar(e):
-        x, y = kartu.winfo_pointerxy()
-        if not di_dalam(kartu.winfo_containing(x, y), kartu):
-            kartu.config(highlightbackground=warna_border(id_book))
+        floating_icons = [
+            {"x_ratio": 0.20, "y_ratio": 0.22, "icon": "📘", "label": "Sains Data", "phase": 0.0},
+            {"x_ratio": 0.80, "y_ratio": 0.26, "icon": "📙", "label": "Pemrograman", "phase": 1.6},
+            {"x_ratio": 0.22, "y_ratio": 0.78, "icon": "📗", "label": "Self Improvement", "phase": 3.1},
+            {"x_ratio": 0.78, "y_ratio": 0.75, "icon": "📕", "label": "Teknologi", "phase": 4.5},
+        ]
 
-    for w in semua_widget(kartu):
-        w.bind("<Enter>", masuk)
-        w.bind("<Leave>", keluar)
-        w.bind("<Button-1>", lambda e, i=id_book: pilih_kartu(i))
-        w.bind("<Double-Button-1>", lambda e: buka_pdf())
+        taglines = [
+            "Baca e-book favoritmu kapan saja & di mana saja.",
+            "Ekstrak sampul halaman pertama PDF secara otomatis.",
+            "Intip cuplikan bab & isi halaman sebelum membaca penuh.",
+        ]
+        anim_state = {"tick": 0, "tag_idx": 0, "char_idx": 0, "pause": 0}
 
-    return kartu
+        def animate_hero():
+            if not hero_canvas.winfo_exists():
+                return
+            try:
+                w = hero_canvas.winfo_width()
+                h = hero_canvas.winfo_height()
+                if w < 50:
+                    w, h = 780, 740
 
+                hero_canvas.delete("all")
+                t = anim_state["tick"] * 0.05
 
-def susun_kartu(paksa=False):
-    if not daftar_kartu:
-        return
-    lebar = kanvas.winfo_width()
-    n_kolom = max(1, lebar // (LEBAR_KARTU + 2 * JARAK))
-    if n_kolom == kolom_aktif[0] and not paksa:
-        return
-    kolom_aktif[0] = n_kolom
-    for c in range(20):
-        isi_kartu.grid_columnconfigure(c, weight=1 if c < n_kolom else 0)
-    for i, kartu in enumerate(daftar_kartu):
-        kartu.grid(
-            row=i // n_kolom,
-            column=i % n_kolom,
-            padx=JARAK,
-            pady=JARAK,
-            sticky="n",
-        )
+                step = 56
+                for gx in range(0, w, step):
+                    hero_canvas.create_line(gx, 0, gx, h, fill="#111c33")
+                for gy in range(0, h, step):
+                    hero_canvas.create_line(0, gy, w, gy, fill="#111c33")
 
+                for orb in orbs:
+                    orb["y"] -= orb["speed_y"]
+                    if orb["y"] + orb["r"] < 0:
+                        orb["y"] = h + orb["r"]
+                        orb["x"] = random.uniform(40, max(120, w - 40))
+                    ox = orb["x"] + math.sin(t + orb["phase"]) * 18
+                    oy = orb["y"]
+                    r = orb["r"]
+                    hero_canvas.create_oval(
+                        ox - r, oy - r, ox + r, oy + r,
+                        outline=orb["color"], width=1.5, fill="#0f1d3a"
+                    )
 
-def muat_koleksi(keyword=""):
-    for w in isi_kartu.winfo_children():
-        w.destroy()
-    daftar_kartu.clear()
-    kartu_by_id.clear()
-    data_buku.clear()
-    for c in range(20):
-        isi_kartu.grid_columnconfigure(c, weight=0)
+                cx, cy = w / 2, h / 2 - 20
 
-    try:
-        data = ambil_book(keyword, kategori_aktif["nilai"])
-    except mysql.connector.Error as e:
-        messagebox.showerror("Error Database", f"Gagal memuat koleksi:\n{e}")
-        return
+                pulse = math.sin(t * 1.4) * 10
+                for extra, col in [(74 + pulse, "#1e3a8a"), (54 + pulse * 0.6, "#2563eb")]:
+                    hero_canvas.create_oval(
+                        cx - extra, cy - 65 - extra, cx + extra, cy - 65 + extra,
+                        outline=col, width=2
+                    )
 
-    lbl_jumlah.config(text=f"{len(data)} e-book ditemukan")
-    kanvas.yview_moveto(0)
+                hero_canvas.create_oval(
+                    cx - 44, cy - 109, cx + 44, cy - 21,
+                    fill="#1d4ed8", outline="#60a5fa", width=2
+                )
+                hero_canvas.create_text(
+                    cx, cy - 65, text="📚", font=("Segoe UI Emoji", 30), fill="white"
+                )
 
-    if not data:
-        kartu_terpilih["id"] = None
-        isi_kartu.grid_columnconfigure(0, weight=1)
+                hero_canvas.create_text(
+                    cx, cy + 12, text="E-BOOK LIBRARY",
+                    font=("Segoe UI", 24, "bold"), fill="white"
+                )
+                hero_canvas.create_text(
+                    cx, cy + 42, text="Sistem Manajemen & Koleksi Buku Digital",
+                    font=("Segoe UI", 11), fill="#93c5fd"
+                )
+
+                current_full = taglines[anim_state["tag_idx"]]
+                if anim_state["pause"] > 0:
+                    anim_state["pause"] -= 1
+                    if anim_state["pause"] == 0:
+                        anim_state["char_idx"] = 0
+                        anim_state["tag_idx"] = (anim_state["tag_idx"] + 1) % len(taglines)
+                else:
+                    if anim_state["tick"] % 2 == 0:
+                        anim_state["char_idx"] += 1
+                        if anim_state["char_idx"] >= len(current_full):
+                            anim_state["pause"] = 55
+
+                shown_text = current_full[:anim_state["char_idx"]]
+                cursor_char = "|" if (anim_state["tick"] // 10) % 2 == 0 else ""
+
+                pill_w = min(460, w - 60)
+                hero_canvas.create_rectangle(
+                    cx - pill_w / 2, cy + 68, cx + pill_w / 2, cy + 104,
+                    fill="#16223b", outline="#2563eb", width=1
+                )
+                hero_canvas.create_text(
+                    cx, cy + 86, text=f"{shown_text}{cursor_char}",
+                    font=("Segoe UI", 10), fill="#e2e8f0"
+                )
+
+                for item in floating_icons:
+                    ix = w * item["x_ratio"]
+                    iy = h * item["y_ratio"] + math.sin(t * 1.2 + item["phase"]) * 9
+                    hero_canvas.create_rectangle(
+                        ix - 64, iy - 22, ix + 64, iy + 22,
+                        fill="#131f38", outline="#1e40af", width=1
+                    )
+                    hero_canvas.create_text(
+                        ix, iy, text=f"{item['icon']} {item['label']}",
+                        font=("Segoe UI", 9, "bold"), fill="#cbd5e1"
+                    )
+
+                anim_state["tick"] += 1
+                self.login_anim_id = self.root.after(30, animate_hero)
+            except tk.TclError:
+                pass
+
+        animate_hero()
+
+    # ================= SHELL UTAMA & NAVBAR AKTIF =================
+    def show_main_app(self, initial_tab="Koleksi"):
+        self.clear_root()
+        self.nav_buttons.clear()
+
+        nav = tk.Frame(self.root_container, bg="#0f172a", height=48)
+        nav.pack(fill="x")
+        nav.pack_propagate(False)
+
         tk.Label(
-            isi_kartu,
-            text="Belum ada e-book yang cocok.",
-            bg=WARNA_LATAR,
-            fg=TEKS_ABU,
-            font=("Segoe UI", 11),
-        ).grid(row=0, column=0, pady=40)
-        return
+            nav, text="📚  E-BOOK", bg="#0f172a", fg="white",
+            font=("Segoe UI", 12, "bold"), padx=20
+        ).pack(side="left")
 
-    for buku in data:
-        kartu = buat_kartu(buku)
-        daftar_kartu.append(kartu)
-        kartu_by_id[buku[0]] = kartu
-        data_buku[buku[0]] = buku
-    if kartu_terpilih["id"] not in kartu_by_id:
-        kartu_terpilih["id"] = None
-    kolom_aktif[0] = 0
-    kanvas.update_idletasks()
-    susun_kartu()
+        for tab_name in ["Beranda", "Koleksi", "Account"]:
+            btn = tk.Button(
+                nav, text=tab_name, bg="#0f172a", fg="#cbd5e1",
+                activebackground="#1e40af", activeforeground="white",
+                bd=0, padx=18, pady=12, font=("Segoe UI", 10),
+                cursor="hand2",
+                command=lambda t=tab_name: self.switch_tab(t)
+            )
+            btn.pack(side="left")
+            self.nav_buttons[tab_name] = btn
 
+        tk.Button(
+            nav, text="Logout", bg="#dc2626", fg="white",
+            font=("Segoe UI", 9, "bold"), bd=0, padx=12, pady=5,
+            cursor="hand2", command=self.show_login_page
+        ).pack(side="right", padx=16)
 
-def perbarui_chip():
-    for nilai, b in chip_tombol.items():
-        aktif = nilai == kategori_aktif["nilai"]
-        b.config(
-            bg=BIRU_UTAMA if aktif else INPUT_BG,
-            fg="white" if aktif else TEKS_GELAP,
+        role_text = "ADMIN" if self.current_user["role"] == "admin" else "USER"
+        tk.Label(
+            nav,
+            text=f"Halo, {self.current_user['nama']} ({role_text})",
+            bg="#0f172a", fg="#e2e8f0", font=("Segoe UI", 9)
+        ).pack(side="right", padx=8)
+
+        self.page_container = tk.Frame(self.root_container, bg="#eef2f6")
+        self.page_container.pack(fill="both", expand=True)
+
+        self.switch_tab(initial_tab)
+
+    def switch_tab(self, tab_name):
+        self.active_tab = tab_name
+        for name, btn in self.nav_buttons.items():
+            if name == tab_name:
+                btn.config(bg="#1d4ed8", fg="white", font=("Segoe UI", 10, "bold"))
+            else:
+                btn.config(bg="#0f172a", fg="#cbd5e1", font=("Segoe UI", 10, "normal"))
+
+        for w in self.page_container.winfo_children():
+            w.destroy()
+
+        if tab_name == "Beranda":
+            self.render_beranda_page()
+        elif tab_name == "Koleksi":
+            self.render_koleksi_page()
+        elif tab_name == "Account":
+            self.render_account_page()
+
+    # ================= HALAMAN BERANDA =================
+    def render_beranda_page(self):
+        total_books, total_cats, total_pdfs = self.db.get_stats()
+
+        hero = tk.Frame(self.page_container, bg="white", padx=28, pady=24, highlightthickness=1, highlightbackground="#e2e8f0")
+        hero.pack(fill="x", padx=20, pady=20)
+
+        tk.Label(
+            hero,
+            text=f"Selamat Datang, {self.current_user['nama']}!",
+            bg="white", fg="#0f172a", font=("Segoe UI", 18, "bold")
+        ).pack(anchor="w")
+
+        tk.Label(
+            hero,
+            text="Akses koleksi e-book digital, intip cuplikan bab menarik, dan baca PDF langsung di dalam aplikasi.",
+            bg="white", fg="#475569", font=("Segoe UI", 10)
+        ).pack(anchor="w", pady=(4, 16))
+
+        tk.Button(
+            hero, text="Buka Koleksi E-Book →", bg="#2563eb", fg="white",
+            font=("Segoe UI", 10, "bold"), bd=0, padx=18, pady=8,
+            cursor="hand2", command=lambda: self.switch_tab("Koleksi")
+        ).pack(anchor="w")
+
+        stats_row = tk.Frame(self.page_container, bg="#eef2f6")
+        stats_row.pack(fill="x", padx=20)
+
+        stat_items = [
+            ("Total E-Book", str(total_books), "#1d4ed8"),
+            ("Kategori Tersedia", str(total_cats), "#059669"),
+            ("PDF Siap Baca", str(total_pdfs), "#d97706"),
+        ]
+        for title, val, color in stat_items:
+            box = tk.Frame(stats_row, bg="white", padx=24, pady=18, width=240, highlightthickness=1, highlightbackground="#e2e8f0")
+            box.pack(side="left", padx=(0, 14))
+            tk.Label(box, text=title, bg="white", fg="#64748b", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+            tk.Label(box, text=val, bg="white", fg=color, font=("Segoe UI", 22, "bold")).pack(anchor="w", pady=(4, 0))
+
+    # ================= HALAMAN ACCOUNT =================
+    def render_account_page(self):
+        card = tk.Frame(self.page_container, bg="white", padx=30, pady=26, highlightthickness=1, highlightbackground="#e2e8f0")
+        card.pack(anchor="nw", padx=20, pady=20)
+
+        tk.Label(card, text="Informasi Akun", bg="white", fg="#0f172a", font=("Segoe UI", 15, "bold")).pack(anchor="w", pady=(0, 14))
+
+        details = [
+            ("Nama Lengkap", self.current_user["nama"]),
+            ("Username", self.current_user["username"]),
+            ("Hak Akses (Role)", self.current_user["role"].upper()),
+        ]
+        for label, value in details:
+            row = tk.Frame(card, bg="white")
+            row.pack(fill="x", pady=5)
+            tk.Label(row, text=f"{label}:", width=18, anchor="w", bg="white", fg="#64748b", font=("Segoe UI", 10)).pack(side="left")
+            tk.Label(row, text=value, anchor="w", bg="white", fg="#0f172a", font=("Segoe UI", 10, "bold")).pack(side="left")
+
+        tk.Button(
+            card, text="Keluar dari Akun (Logout)", bg="#ef4444", fg="white",
+            font=("Segoe UI", 10, "bold"), bd=0, padx=16, pady=8,
+            cursor="hand2", command=self.show_login_page
+        ).pack(anchor="w", pady=(20, 0))
+
+    # ================= HALAMAN KOLEKSI E-BOOK =================
+    def render_koleksi_page(self):
+        is_admin = (self.current_user["role"] == "admin")
+
+        header = tk.Frame(self.page_container, bg="white", highlightthickness=1, highlightbackground="#e2e8f0")
+        header.pack(fill="x", padx=12, pady=(10, 6))
+
+        top_row = tk.Frame(header, bg="white")
+        top_row.pack(fill="x", padx=16, pady=(12, 6))
+
+        tk.Label(
+            top_row, text="Koleksi E-book", bg="white", fg="#0f172a",
+            font=("Segoe UI", 14, "bold")
+        ).pack(side="left")
+
+        if is_admin:
+            tk.Label(
+                top_row, text="• MODE ADMIN", bg="#fee2e2", fg="#dc2626",
+                font=("Segoe UI", 8, "bold"), padx=8, pady=3
+            ).pack(side="left", padx=10)
+
+        tk.Button(
+            top_row, text="📖 Buka PDF", bg="#0f172a", fg="white",
+            font=("Segoe UI", 9, "bold"), bd=0, padx=12, pady=5,
+            cursor="hand2", command=self.open_selected_pdf
+        ).pack(side="right", padx=(6, 0))
+
+        tk.Button(
+            top_row, text="👁 Lihat Isi Buku", bg="#2563eb", fg="white",
+            font=("Segoe UI", 9, "bold"), bd=0, padx=14, pady=5,
+            cursor="hand2", command=self.open_ebook_preview
+        ).pack(side="right", padx=(6, 0))
+
+        tk.Button(
+            top_row, text="Cari", bg="#e2e8f0", fg="#0f172a",
+            font=("Segoe UI", 9, "bold"), bd=0, padx=14, pady=5,
+            cursor="hand2", command=self.load_books
+        ).pack(side="right", padx=(6, 0))
+
+        self.search_var = tk.StringVar()
+        search_entry = tk.Entry(
+            top_row, textvariable=self.search_var, width=22,
+            font=("Segoe UI", 10), relief="solid", bd=1
+        )
+        search_entry.pack(side="right", ipady=3)
+        search_entry.bind("<Return>", lambda e: self.load_books())
+
+        bottom_row = tk.Frame(header, bg="white")
+        bottom_row.pack(fill="x", padx=16, pady=(2, 10))
+
+        self.cat_filter_frame = tk.Frame(bottom_row, bg="white")
+        self.cat_filter_frame.pack(side="left")
+
+        self.count_label = tk.Label(
+            bottom_row, text="0 e-book ditemukan • Klik 2x kartu untuk melihat isi dalam",
+            bg="white", fg="#475569", font=("Segoe UI", 9, "bold")
+        )
+        self.count_label.pack(side="right")
+
+        wrapper = tk.Frame(self.page_container, bg="#eef2f6")
+        wrapper.pack(fill="both", expand=True, padx=12, pady=4)
+
+        self.canvas = tk.Canvas(wrapper, bg="#eef2f6", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(wrapper, orient="vertical", command=self.canvas.yview)
+
+        self.cards_container = tk.Frame(self.canvas, bg="#eef2f6")
+        self.cards_container.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         )
 
+        self.canvas.create_window((0, 0), window=self.cards_container, anchor="nw")
+        self.canvas.configure(yscrollcommand=scrollbar.set)
 
-def pilih_kategori(nilai):
-    kategori_aktif["nilai"] = nilai
-    perbarui_chip()
-    muat_koleksi(entry_cari.get().strip())
+        self.canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
 
+        if is_admin:
+            self.build_admin_panel()
 
-def muat_kategori():
-    for w in chip_isi.winfo_children():
-        w.destroy()
-    chip_tombol.clear()
-    try:
-        daftar = ambil_kategori()
-    except mysql.connector.Error:
-        daftar = []
-    if kategori_aktif["nilai"] not in daftar:
-        kategori_aktif["nilai"] = ""
-    for nilai in [""] + daftar:
-        b = tk.Button(
-            chip_isi,
-            text=nilai or "Semua",
-            bd=0,
-            padx=11,
-            pady=3,
+        self.refresh_categories()
+        self.load_books()
+
+    def build_admin_panel(self):
+        admin_wrapper = tk.Frame(self.page_container, bg="white", highlightthickness=1, highlightbackground="#cbd5e1")
+        admin_wrapper.pack(fill="x", side="bottom")
+
+        admin_header = tk.Frame(admin_wrapper, bg="#0f172a", height=28)
+        admin_header.pack(fill="x")
+        admin_header.pack_propagate(False)
+        tk.Label(
+            admin_header, text="⚙  PANEL KELOLA E-BOOK (KHUSUS ADMIN)",
+            bg="#0f172a", fg="white", font=("Segoe UI", 8, "bold"), padx=14
+        ).pack(side="left", pady=4)
+
+        form = tk.Frame(admin_wrapper, bg="white", padx=16, pady=10)
+        form.pack(fill="x")
+
+        tk.Label(form, text="Judul Buku", bg="white", fg="#334155", font=("Segoe UI", 8, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(form, text="Penulis", bg="white", fg="#334155", font=("Segoe UI", 8, "bold")).grid(row=0, column=1, sticky="w", padx=8)
+        tk.Label(form, text="Kategori", bg="white", fg="#334155", font=("Segoe UI", 8, "bold")).grid(row=0, column=2, sticky="w")
+        tk.Label(form, text="Tahun", bg="white", fg="#334155", font=("Segoe UI", 8, "bold")).grid(row=0, column=3, sticky="w", padx=8)
+
+        self.judul_var = tk.StringVar()
+        self.penulis_var = tk.StringVar()
+        self.kategori_var = tk.StringVar(value="self improvement")
+        self.tahun_var = tk.StringVar()
+        self.sinopsis_var = tk.StringVar()
+
+        tk.Entry(form, textvariable=self.judul_var, width=26, font=("Segoe UI", 9), relief="solid", bd=1).grid(row=1, column=0, ipady=3)
+        tk.Entry(form, textvariable=self.penulis_var, width=20, font=("Segoe UI", 9), relief="solid", bd=1).grid(row=1, column=1, padx=8, ipady=3)
+
+        self.kategori_combo = ttk.Combobox(
+            form, textvariable=self.kategori_var, width=18,
+            values=["self improvement", "teknologi", "sains data", "pemrograman", "bisnis", "novel"]
+        )
+        self.kategori_combo.grid(row=1, column=2, ipady=2)
+
+        tk.Entry(form, textvariable=self.tahun_var, width=8, font=("Segoe UI", 9), relief="solid", bd=1).grid(row=1, column=3, padx=8, ipady=3)
+
+        tk.Button(
+            form, text="+ Tambah Buku", bg="#16a34a", fg="white",
+            font=("Segoe UI", 9, "bold"), bd=0, width=15, pady=5,
+            cursor="hand2", command=self.add_book
+        ).grid(row=1, column=4, padx=(6, 0))
+
+        tk.Button(
+            form, text="Reset Form", bg="#f1f5f9", fg="#334155",
+            font=("Segoe UI", 8), bd=0, padx=10, pady=5,
+            cursor="hand2", command=self.reset_form
+        ).grid(row=1, column=5, padx=(8, 0))
+
+        tk.Button(
+            form, text="📎 Pilih PDF", bg="#e2e8f0", fg="#0f172a",
+            font=("Segoe UI", 9, "bold"), bd=0, padx=12, pady=5,
+            cursor="hand2", command=self.choose_pdf
+        ).grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+        self.pdf_status_label = tk.Label(
+            form, text="Belum ada file PDF", bg="white", fg="#64748b", font=("Segoe UI", 8)
+        )
+        self.pdf_status_label.grid(row=2, column=1, sticky="w", padx=8, pady=(8, 0))
+
+        teaser_box = tk.Frame(form, bg="white")
+        teaser_box.grid(row=2, column=2, columnspan=2, sticky="w", pady=(8, 0))
+        tk.Label(teaser_box, text="Cuplikan:", bg="white", fg="#334155", font=("Segoe UI", 8, "bold")).pack(side="left")
+        tk.Entry(teaser_box, textvariable=self.sinopsis_var, width=24, font=("Segoe UI", 8), relief="solid", bd=1).pack(side="left", padx=(4, 0), ipady=2)
+
+        tk.Button(
+            form, text="🏷 Update Buku", bg="#2563eb", fg="white",
+            font=("Segoe UI", 9, "bold"), bd=0, width=15, pady=5,
+            cursor="hand2", command=self.update_book
+        ).grid(row=2, column=4, padx=(6, 0), pady=(8, 0))
+
+        tk.Button(
+            form, text="🗑 Hapus Terpilih", bg="#ef4444", fg="white",
+            font=("Segoe UI", 9, "bold"), bd=0, width=15, pady=5,
+            cursor="hand2", command=self.delete_book
+        ).grid(row=2, column=5, padx=(8, 0), pady=(8, 0))
+
+    # ================= JENDELA OBJEK MENARIK & PRATINJAU ISI E-BOOK =================
+    def open_ebook_preview(self):
+        if not self.selected_book_id:
+            messagebox.showinfo("Pilih Buku", "Klik salah satu kartu e-book terlebih dahulu untuk melihat isi dalamnya.")
+            return
+
+        detail = self.db.get_book_detail(self.selected_book_id)
+        if not detail:
+            return
+
+        book_id, judul, penulis, kategori, tahun, pdf_path, cover_path, sinopsis, highlight = detail
+        has_pdf = bool(pdf_path and os.path.exists(pdf_path))
+
+        if not sinopsis or not sinopsis.strip():
+            sinopsis = (
+                f"“{judul}” karya {penulis} menghadirkan pembahasan terstruktur seputar {kategori}. "
+                "Dilengkapi konsep inti, contoh penerapan nyata, serta rangkuman praktis yang mudah dipahami pembaca."
+            )
+
+        if highlight and highlight.strip():
+            chapters = [h.strip() for h in highlight.split("|") if h.strip()]
+        else:
+            chapters = [
+                f"Bab 1: Fondasi & Konsep Utama {kategori.title()}",
+                f"Bab 2: Studi Kasus & Penerapan Praktis oleh {penulis}",
+                "Bab 3: Intisari, Tips Eksekusi & Rangkuman Pembaca",
+            ]
+
+        pdf_doc = None
+        total_pages = 3
+        if has_pdf:
+            try:
+                pdf_doc = fitz.open(pdf_path)
+                total_pages = max(1, len(pdf_doc))
+            except Exception:
+                pdf_doc = None
+
+        est_minutes = max(5, total_pages * 2)
+
+        win = tk.Toplevel(self.root)
+        win.title(f"Intip Isi E-Book — {judul}")
+        win.geometry("1120x690")
+        win.minsize(960, 600)
+        win.configure(bg="#eef2f6")
+        win.transient(self.root)
+
+        preview_state = {
+            "page": 0,
+            "zoom": 1.15,
+            "photo_ref": None,
+            "cover_ref": None,
+            "anim_id": None,
+            "tick": 0,
+            "active_chapter": 0,
+        }
+
+        def on_close():
+            if preview_state["anim_id"] is not None:
+                try:
+                    win.after_cancel(preview_state["anim_id"])
+                except Exception:
+                    pass
+            if pdf_doc is not None:
+                try:
+                    pdf_doc.close()
+                except Exception:
+                    pass
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
+
+        # ---- 1. HEADER BANNER BERANIMASI ----
+        banner = tk.Canvas(win, bg="#0f172a", height=74, highlightthickness=0)
+        banner.pack(fill="x")
+
+        sparkles = [
+            {"rx": random.uniform(0.05, 0.95), "ry": random.uniform(0.15, 0.85), "phase": random.uniform(0, 6.28)}
+            for _ in range(18)
+        ]
+
+        def animate_banner():
+            if not banner.winfo_exists():
+                return
+            bw = banner.winfo_width() or 1120
+            bh = 74
+            banner.delete("all")
+            t = preview_state["tick"] * 0.08
+
+            for sp in sparkles:
+                sx = bw * sp["rx"] + math.sin(t + sp["phase"]) * 8
+                sy = bh * sp["ry"] + math.cos(t + sp["phase"]) * 4
+                size = 2 + (math.sin(t * 1.5 + sp["phase"]) + 1) * 1.3
+                banner.create_oval(sx - size, sy - size, sx + size, sy + size, fill="#38bdf8", outline="")
+
+            banner.create_text(
+                24, 26, anchor="w", text=f"✨ PRATINJAU ISI E-BOOK  •  {judul.upper()}",
+                font=("Segoe UI", 13, "bold"), fill="white"
+            )
+            banner.create_text(
+                24, 50, anchor="w",
+                text=f"Penulis: {penulis}   |   Kategori: {kategori}   |   Tahun: {tahun}",
+                font=("Segoe UI", 9), fill="#93c5fd"
+            )
+            preview_state["tick"] += 1
+            preview_state["anim_id"] = win.after(45, animate_banner)
+
+        animate_banner()
+
+        # ---- 2. BODY SPLIT: KIRI (OBJEK MENARIK) & KANAN (HALAMAN BACA) ----
+        body = tk.Frame(win, bg="#eef2f6")
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+
+        left_panel = tk.Frame(body, bg="white", width=390, highlightthickness=1, highlightbackground="#cbd5e1")
+        left_panel.pack(side="left", fill="y", padx=(0, 12))
+        left_panel.pack_propagate(False)
+
+        top_info = tk.Frame(left_panel, bg="white", padx=16, pady=14)
+        top_info.pack(fill="x")
+
+        shadow_frame = tk.Frame(top_info, bg="#cbd5e1", padx=3, pady=3)
+        shadow_frame.pack(side="left")
+        cover_holder = tk.Frame(shadow_frame, bg="#fce7f3", width=106, height=148)
+        cover_holder.pack()
+        cover_holder.pack_propagate(False)
+
+        loaded_cover = False
+        if cover_path and os.path.exists(cover_path):
+            try:
+                cimg = Image.open(cover_path).resize((106, 148), Image.Resampling.LANCZOS)
+                cphoto = ImageTk.PhotoImage(cimg)
+                preview_state["cover_ref"] = cphoto
+                tk.Label(cover_holder, image=cphoto, bg="white", bd=0).pack(fill="both", expand=True)
+                loaded_cover = True
+            except Exception:
+                loaded_cover = False
+
+        if not loaded_cover:
+            tk.Label(
+                cover_holder, text=judul, bg="#fce7f3", fg="#831843",
+                font=("Segoe UI", 8, "bold"), wraplength=90, justify="left", anchor="sw", padx=8, pady=8
+            ).pack(fill="both", expand=True)
+
+        meta_side = tk.Frame(top_info, bg="white", padx=12)
+        meta_side.pack(side="left", fill="both", expand=True)
+
+        tk.Label(
+            meta_side, text="⭐ REKOMENDASI BACA", bg="#fef3c7", fg="#b45309",
+            font=("Segoe UI", 7, "bold"), padx=7, pady=2
+        ).pack(anchor="w")
+
+        tk.Label(
+            meta_side, text=judul, bg="white", fg="#0f172a",
+            font=("Segoe UI", 11, "bold"), wraplength=215, justify="left"
+        ).pack(anchor="w", pady=(5, 2))
+
+        tk.Label(
+            meta_side, text=f"oleh {penulis}", bg="white", fg="#64748b",
+            font=("Segoe UI", 9)
+        ).pack(anchor="w", pady=(0, 8))
+
+        stats_grid = tk.Frame(meta_side, bg="white")
+        stats_grid.pack(fill="x")
+
+        for st_lbl, st_val, st_bg, st_fg in [
+            ("Halaman", f"{total_pages} Hal", "#eff6ff", "#1d4ed8"),
+            ("Waktu Baca", f"±{est_minutes} Mnt", "#ecfdf5", "#047857"),
+        ]:
+            pill = tk.Frame(stats_grid, bg=st_bg, padx=8, pady=5)
+            pill.pack(side="left", padx=(0, 6))
+            tk.Label(pill, text=st_lbl, bg=st_bg, fg="#475569", font=("Segoe UI", 7)).pack(anchor="w")
+            tk.Label(pill, text=st_val, bg=st_bg, fg=st_fg, font=("Segoe UI", 9, "bold")).pack(anchor="w")
+
+        quote_box = tk.Frame(left_panel, bg="#f8fafc", padx=14, pady=10, highlightthickness=1, highlightbackground="#e2e8f0")
+        quote_box.pack(fill="x", padx=16, pady=(2, 12))
+
+        tk.Label(
+            quote_box, text="💬 CUPLIKAN & DAYA TARIK ISI",
+            bg="#f8fafc", fg="#1d4ed8", font=("Segoe UI", 8, "bold")
+        ).pack(anchor="w", pady=(0, 4))
+
+        tk.Label(
+            quote_box, text=sinopsis, bg="#f8fafc", fg="#334155",
+            font=("Segoe UI", 9, "italic"), wraplength=325, justify="left"
+        ).pack(anchor="w")
+
+        tk.Label(
+            left_panel, text="📑 POIN & BAB MENARIK DI DALAMNYA",
+            bg="white", fg="#0f172a", font=("Segoe UI", 8, "bold")
+        ).pack(anchor="w", padx=16, pady=(0, 6))
+
+        chapter_cards = []
+
+        def select_chapter_card(idx):
+            preview_state["active_chapter"] = idx
+            for i, (frm, lbl) in enumerate(chapter_cards):
+                if i == idx:
+                    frm.config(bg="#eff6ff", highlightbackground="#2563eb", highlightthickness=2)
+                    lbl.config(bg="#eff6ff", fg="#1d4ed8")
+                else:
+                    frm.config(bg="#f8fafc", highlightbackground="#e2e8f0", highlightthickness=1)
+                    lbl.config(bg="#f8fafc", fg="#334155")
+            if pdf_doc is None:
+                preview_state["page"] = min(idx, total_pages - 1)
+                render_preview_page()
+
+        for idx, ch_text in enumerate(chapters[:3]):
+            c_frame = tk.Frame(left_panel, bg="#f8fafc", padx=10, pady=8, highlightthickness=1, highlightbackground="#e2e8f0", cursor="hand2")
+            c_frame.pack(fill="x", padx=16, pady=3)
+            c_lbl = tk.Label(
+                c_frame, text=f"✦  {ch_text}", bg="#f8fafc", fg="#334155",
+                font=("Segoe UI", 8, "bold"), wraplength=325, justify="left", anchor="w"
+            )
+            c_lbl.pack(fill="x")
+            chapter_cards.append((c_frame, c_lbl))
+            c_frame.bind("<Button-1>", lambda e, i=idx: select_chapter_card(i))
+            c_lbl.bind("<Button-1>", lambda e, i=idx: select_chapter_card(i))
+
+        bottom_cta = tk.Frame(left_panel, bg="white", padx=16, pady=12)
+        bottom_cta.pack(side="bottom", fill="x")
+
+        if has_pdf:
+            tk.Button(
+                bottom_cta, text="📖 Buka PDF Layar Penuh", bg="#16a34a", fg="white",
+                font=("Segoe UI", 9, "bold"), bd=0, pady=9, cursor="hand2",
+                command=self.open_selected_pdf
+            ).pack(fill="x")
+        else:
+            tk.Label(
+                bottom_cta,
+                text="ℹ File PDF lengkap belum diunggah oleh admin.\nMenampilkan cuplikan isi interaktif di panel kanan.",
+                bg="#fefce8", fg="#854d0e", font=("Segoe UI", 8), padx=8, pady=6, justify="left"
+            ).pack(fill="x")
+
+        # PANEL KANAN: PRATINJAU HALAMAN ISI BUKU (PAGE FLIPPER)
+        right_panel = tk.Frame(body, bg="white", highlightthickness=1, highlightbackground="#cbd5e1")
+        right_panel.pack(side="left", fill="both", expand=True)
+
+        toolbar = tk.Frame(right_panel, bg="#f8fafc", height=44, highlightthickness=1, highlightbackground="#e2e8f0")
+        toolbar.pack(fill="x")
+        toolbar.pack_propagate(False)
+
+        page_indicator = tk.Label(
+            toolbar, text=f"Halaman 1 dari {total_pages}",
+            bg="#f8fafc", fg="#0f172a", font=("Segoe UI", 9, "bold"), padx=14
+        )
+        page_indicator.pack(side="left")
+
+        def change_page(delta):
+            new_p = preview_state["page"] + delta
+            if 0 <= new_p < total_pages:
+                preview_state["page"] = new_p
+                render_preview_page()
+
+        def change_zoom(delta):
+            if pdf_doc is None:
+                return
+            preview_state["zoom"] = max(0.7, min(2.2, preview_state["zoom"] + delta))
+            render_preview_page()
+
+        tk.Button(
+            toolbar, text="Berikutnya ▶", bg="#2563eb", fg="white",
+            font=("Segoe UI", 8, "bold"), bd=0, padx=12, pady=5,
+            cursor="hand2", command=lambda: change_page(1)
+        ).pack(side="right", padx=(4, 12), pady=7)
+
+        tk.Button(
+            toolbar, text="◀ Sebelumnya", bg="#e2e8f0", fg="#0f172a",
+            font=("Segoe UI", 8, "bold"), bd=0, padx=12, pady=5,
+            cursor="hand2", command=lambda: change_page(-1)
+        ).pack(side="right", padx=4, pady=7)
+
+        if pdf_doc is not None:
+            tk.Button(
+                toolbar, text="Zoom +", bg="white", fg="#334155",
+                font=("Segoe UI", 8, "bold"), bd=1, relief="solid", padx=8, pady=3,
+                cursor="hand2", command=lambda: change_zoom(0.2)
+            ).pack(side="right", padx=4, pady=7)
+
+            tk.Button(
+                toolbar, text="Zoom -", bg="white", fg="#334155",
+                font=("Segoe UI", 8, "bold"), bd=1, relief="solid", padx=8, pady=3,
+                cursor="hand2", command=lambda: change_zoom(-0.2)
+            ).pack(side="right", padx=2, pady=7)
+
+        page_canvas = tk.Canvas(right_panel, bg="#e2e8f0", highlightthickness=0)
+        v_scroll = ttk.Scrollbar(right_panel, orient="vertical", command=page_canvas.yview)
+        page_canvas.configure(yscrollcommand=v_scroll.set)
+        v_scroll.pack(side="right", fill="y")
+        page_canvas.pack(side="left", fill="both", expand=True)
+
+        def render_preview_page():
+            page_canvas.delete("all")
+            p_idx = preview_state["page"]
+            page_indicator.config(text=f"Halaman {p_idx + 1} dari {total_pages}")
+
+            if pdf_doc is not None:
+                page = pdf_doc.load_page(p_idx)
+                pix = page.get_pixmap(matrix=fitz.Matrix(preview_state["zoom"], preview_state["zoom"]), alpha=False)
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                photo = ImageTk.PhotoImage(img)
+                preview_state["photo_ref"] = photo
+
+                cw = max(page_canvas.winfo_width(), pix.width + 40)
+                x_center = cw // 2
+                page_canvas.create_rectangle(
+                    x_center - pix.width // 2 + 4, 24,
+                    x_center + pix.width // 2 + 4, 24 + pix.height,
+                    fill="#94a3b8", outline=""
+                )
+                page_canvas.create_image(x_center, 20, anchor="n", image=photo)
+                page_canvas.configure(scrollregion=(0, 0, cw, pix.height + 45))
+            else:
+                cw = page_canvas.winfo_width() or 680
+                paper_w = min(560, cw - 50)
+                x0 = (cw - paper_w) // 2
+                y0 = 24
+                paper_h = 470
+
+                page_canvas.create_rectangle(x0 + 6, y0 + 6, x0 + paper_w + 6, y0 + paper_h + 6, fill="#cbd5e1", outline="")
+                page_canvas.create_rectangle(x0, y0, x0 + paper_w, y0 + paper_h, fill="#fffbeb", outline="#fcd34d", width=2)
+
+                page_canvas.create_rectangle(x0, y0, x0 + paper_w, y0 + 10, fill="#2563eb", outline="")
+                active_ch = chapters[p_idx % len(chapters)]
+
+                page_canvas.create_text(
+                    x0 + 32, y0 + 42, anchor="w",
+                    text=f"CUPLIKAN HALAMAN {p_idx + 1}  •  {kategori.upper()}",
+                    font=("Segoe UI", 8, "bold"), fill="#2563eb"
+                )
+                page_canvas.create_text(
+                    x0 + 32, y0 + 74, anchor="w", text=active_ch,
+                    font=("Georgia", 14, "bold"), fill="#0f172a", width=paper_w - 64
+                )
+                page_canvas.create_line(x0 + 32, y0 + 112, x0 + paper_w - 32, y0 + 112, fill="#fde68a", width=2)
+
+                sample_paragraphs = [
+                    f"Dalam pembahasan ini, {penulis} mengajak pembaca menyelami inti dari “{judul}” secara runtut dan aplikatif.\n\n"
+                    f"{sinopsis}\n\n"
+                    "Setiap bagian disusun agar pembaca dapat langsung mempraktikkan gagasan utama ke dalam studi maupun aktivitas sehari-hari.",
+                    f"Sorotan Utama pada {active_ch}:\n\n"
+                    "1. Memahami pola pikir dasar sebelum melangkah ke tahap teknis.\n"
+                    "2. Menghindari kesalahan umum yang sering dilakukan pemula.\n"
+                    "3. Menerapkan langkah terukur untuk hasil yang konsisten.",
+                    f"Ringkasan Penutup — {judul}:\n\n"
+                    "Pembaca akan memperoleh kerangka berpikir yang jernih, contoh konkret, serta panduan langkah demi langkah yang siap diterapkan setelah menyelesaikan buku ini."
+                ]
+
+                page_canvas.create_text(
+                    x0 + 32, y0 + 132, anchor="nw",
+                    text=sample_paragraphs[p_idx % len(sample_paragraphs)],
+                    font=("Georgia", 11), fill="#1e293b", width=paper_w - 64
+                )
+
+                page_canvas.create_text(
+                    x0 + paper_w // 2, y0 + paper_h - 24,
+                    text=f"— {p_idx + 1} —", font=("Georgia", 10, "italic"), fill="#92400e"
+                )
+                page_canvas.configure(scrollregion=(0, 0, cw, paper_h + 50))
+
+        select_chapter_card(0)
+        win.after(60, render_preview_page)
+
+    # ================= EKSTRAK COVER & RENDER KARTU =================
+    def process_pdf_and_cover(self, source_pdf_path, book_id):
+        if not source_pdf_path or not os.path.exists(source_pdf_path):
+            return "", ""
+
+        dest_pdf = os.path.join(PDF_DIR, f"ebook_{book_id}.pdf")
+        if os.path.abspath(source_pdf_path) != os.path.abspath(dest_pdf):
+            shutil.copy2(source_pdf_path, dest_pdf)
+
+        cover_path = os.path.join(COVER_DIR, f"cover_{book_id}.png")
+        try:
+            doc = fitz.open(dest_pdf)
+            if len(doc) > 0:
+                page = doc.load_page(0)
+                pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+                pix.save(cover_path)
+            doc.close()
+        except Exception as e:
+            messagebox.showwarning("Peringatan Cover", f"PDF tersimpan, tetapi gagal merender cover:\n{e}")
+            cover_path = ""
+
+        return dest_pdf, cover_path
+
+    def refresh_categories(self):
+        for w in self.cat_filter_frame.winfo_children():
+            w.destroy()
+
+        for cat in self.db.get_categories():
+            active = (cat == self.active_category)
+            tk.Button(
+                self.cat_filter_frame,
+                text=cat,
+                bg="#1d4ed8" if active else "#f1f5f9",
+                fg="white" if active else "#334155",
+                font=("Segoe UI", 8, "bold"),
+                bd=0, padx=12, pady=4, cursor="hand2",
+                command=lambda c=cat: self.set_category_filter(c)
+            ).pack(side="left", padx=(0, 6))
+
+    def set_category_filter(self, category):
+        self.active_category = category
+        self.refresh_categories()
+        self.load_books()
+
+    def load_books(self):
+        for w in self.cards_container.winfo_children():
+            w.destroy()
+        self.cover_refs.clear()
+
+        books = self.db.get_books(self.search_var.get(), self.active_category)
+        self.count_label.config(text=f"{len(books)} e-book ditemukan • Klik 2x kartu untuk melihat isi dalam")
+
+        max_cols = 6
+        for idx, book in enumerate(books):
+            self.create_book_card(book, idx // max_cols, idx % max_cols)
+
+    def create_book_card(self, book, row, col):
+        book_id, judul, penulis, kategori, tahun, pdf_path, cover_path = book
+        is_selected = (book_id == self.selected_book_id)
+
+        card_w = 182
+        card = tk.Frame(
+            self.cards_container,
+            bg="white",
+            width=card_w,
+            height=308,
+            highlightthickness=2 if is_selected else 1,
+            highlightbackground="#2563eb" if is_selected else "#e2e8f0",
+            cursor="hand2"
+        )
+        card.grid(row=row, column=col, padx=6, pady=6, sticky="nw")
+        card.pack_propagate(False)
+
+        cover_box = tk.Frame(card, bg="#fce7f3", width=card_w, height=192)
+        cover_box.pack(fill="x")
+        cover_box.pack_propagate(False)
+
+        has_cover_img = False
+        if cover_path and os.path.exists(cover_path):
+            try:
+                img = Image.open(cover_path)
+                img = img.resize((card_w, 192), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(img)
+                self.cover_refs.append(photo)
+                cover_lbl = tk.Label(cover_box, image=photo, bg="white", bd=0)
+                cover_lbl.pack(fill="both", expand=True)
+                has_cover_img = True
+            except Exception:
+                has_cover_img = False
+
+        if not has_cover_img:
+            cover_lbl = tk.Label(
+                cover_box, text=judul, bg="#fce7f3", fg="#831843",
+                font=("Segoe UI", 9, "bold"), wraplength=155, justify="left",
+                anchor="sw", padx=12, pady=12
+            )
+            cover_lbl.pack(fill="both", expand=True)
+
+        peek_badge = tk.Label(
+            cover_box, text="✨ Intip Isi", bg="#0f172a", fg="white",
+            font=("Segoe UI", 7, "bold"), padx=6, pady=2
+        )
+        peek_badge.place(relx=0.95, rely=0.05, anchor="ne")
+
+        info = tk.Frame(card, bg="white", padx=10, pady=8)
+        info.pack(fill="both", expand=True)
+
+        title_lbl = tk.Label(
+            info, text=judul, bg="white", fg="#0f172a",
+            font=("Segoe UI", 9, "bold"), anchor="w", justify="left"
+        )
+        title_lbl.pack(fill="x")
+
+        author_lbl = tk.Label(
+            info, text=penulis, bg="white", fg="#64748b",
+            font=("Segoe UI", 8), anchor="w"
+        )
+        author_lbl.pack(fill="x", pady=(1, 4))
+
+        meta_row = tk.Frame(info, bg="white")
+        meta_row.pack(fill="x")
+
+        cat_pill = tk.Label(
+            meta_row, text=kategori[:15], bg="#eff6ff", fg="#2563eb",
+            font=("Segoe UI", 7, "bold"), padx=6, pady=1
+        )
+        cat_pill.pack(side="left")
+
+        year_lbl = tk.Label(
+            meta_row, text=tahun, bg="white", fg="#64748b",
+            font=("Segoe UI", 8)
+        )
+        year_lbl.pack(side="right")
+
+        has_pdf = bool(pdf_path and os.path.exists(pdf_path))
+        status_lbl = tk.Label(
+            info,
+            text="• PDF Tersedia" if has_pdf else "• Pratinjau Cuplikan",
+            bg="white",
+            fg="#16a34a" if has_pdf else "#2563eb",
             font=("Segoe UI", 8, "bold"),
-            activebackground=BIRU_HOVER,
-            activeforeground="white",
-            cursor="hand2",
-            command=lambda n=nilai: pilih_kategori(n),
+            anchor="w"
         )
-        b.pack(side="left", padx=3)
-        chip_tombol[nilai] = b
-    perbarui_chip()
+        status_lbl.pack(fill="x", pady=(5, 0))
 
+        for widget in [card, cover_box, cover_lbl, peek_badge, info, title_lbl, author_lbl, meta_row, cat_pill, year_lbl, status_lbl]:
+            widget.bind("<Button-1>", lambda e, b=book: self.select_book(b))
+            widget.bind("<Double-Button-1>", lambda e, b=book: self.select_and_preview(b))
 
-def ke_ukuran_kanvas(event):
-    kanvas.itemconfigure(jendela_isi, width=event.width)
-    susun_kartu()
-
-
-def ke_ukuran_isi(event):
-    kanvas.configure(scrollregion=kanvas.bbox("all"))
-
-
-def gulir(event):
-    x, y = root.winfo_pointerxy()
-    if di_dalam(root.winfo_containing(x, y), kanvas):
-        kanvas.yview_scroll(-3 if event.delta > 0 else 3, "units")
-
-
-kanvas.bind("<Configure>", ke_ukuran_kanvas)
-isi_kartu.bind("<Configure>", ke_ukuran_isi)
-root.bind_all("<MouseWheel>", gulir)
-
-
-def atur_akses_koleksi():
-    if sesi["role"] == "admin":
-        form_admin.pack(side="bottom", fill="x", padx=14, pady=(0, 10), before=area_kartu)
-        lbl_mode.config(text="● MODE ADMIN", bg="#fef2f2", fg=MERAH_HOVER)
-    else:
-        form_admin.pack_forget()
-        lbl_mode.config(text="● MODE PEMBACA", bg="#eff6ff", fg=BIRU_HOVER)
-
-
-def pilih_pdf():
-    path = filedialog.askopenfilename(
-        title="Pilih file PDF",
-        filetypes=[("File PDF", "*.pdf")],
-    )
-    if path:
-        pdf_terpilih["path"] = path
-        lbl_pdf.config(text=os.path.basename(path), fg=TEKS_GELAP)
-
-
-def aksi_tambah():
-    if sesi["role"] != "admin":
-        messagebox.showerror("Akses ditolak", "Hanya admin yang boleh menambah e-book.")
-        return
-
-    judul = in_judul.get().strip()
-    penulis = in_penulis.get().strip()
-    kategori = in_kategori.get().strip()
-    tahun = in_tahun.get().strip()
-    sumber = pdf_terpilih["path"]
-
-    if not (judul and penulis and kategori):
-        messagebox.showwarning(
-            "Peringatan", "Judul, penulis, dan kategori wajib diisi!"
+    # ================= AKSI CRUD & BUKA PDF =================
+    def choose_pdf(self):
+        file_path = filedialog.askopenfilename(
+            title="Pilih File E-Book PDF",
+            filetypes=[("File PDF", "*.pdf")]
         )
-        return
-    if kategori not in ("Self Improvement", "Novel"):
-        messagebox.showwarning("Peringatan", "Pilih kategori Self Improvement atau Novel.")
-        return
-    if tahun and not tahun.isdigit():
-        messagebox.showwarning("Peringatan", "Tahun harus berupa angka.")
-        return
-    if sumber and not sumber.lower().endswith(".pdf"):
-        messagebox.showwarning("Peringatan", "File harus berformat PDF.")
-        return
+        if file_path:
+            self.selected_pdf_source = file_path
+            filename = os.path.basename(file_path)
+            self.pdf_status_label.config(text=f"Dipilih: {filename}", fg="#16a34a")
+            if not self.judul_var.get().strip():
+                self.judul_var.set(os.path.splitext(filename)[0])
 
-    nama_file = None
-    if sumber:
-        try:
-            os.makedirs(PDF_DIR, exist_ok=True)
-            nama_file = f"{uuid.uuid4().hex[:8]}_{os.path.basename(sumber)}"
-            shutil.copy2(sumber, os.path.join(PDF_DIR, nama_file))
-        except OSError as e:
-            messagebox.showerror("Error File", f"Gagal menyalin PDF:\n{e}")
+    def add_book(self):
+        judul = self.judul_var.get().strip()
+        penulis = self.penulis_var.get().strip() or "Anonim"
+        kategori = self.kategori_var.get().strip() or "Umum"
+        tahun = self.tahun_var.get().strip() or "2026"
+        sinopsis = self.sinopsis_var.get().strip()
+
+        if not judul:
+            messagebox.showwarning("Input Kosong", "Masukkan Judul Buku terlebih dahulu.")
             return
 
-    try:
-        tambah_book(
-            judul, penulis, kategori, int(tahun) if tahun else None, nama_file
-        )
-    except mysql.connector.Error as e:
-        if nama_file:
-            try:
-                os.remove(os.path.join(PDF_DIR, nama_file))
-            except OSError:
-                pass
-        messagebox.showerror("Error Database", f"Gagal menambah e-book:\n{e}")
-        return
+        new_id = self.db.add_book(judul, penulis, kategori, tahun, sinopsis=sinopsis)
+        pdf_path, cover_path = self.process_pdf_and_cover(self.selected_pdf_source, new_id)
+        self.db.update_book_files(new_id, pdf_path, cover_path)
 
-    for e in (in_judul, in_penulis, in_tahun):
-        e.delete(0, "end")
-    in_kategori.set("")
-    kartu_terpilih["id"] = None
-    pdf_terpilih["path"] = None
-    lbl_pdf.config(text="Belum ada file PDF", fg=TEKS_ABU)
-    kategori_aktif["nilai"] = ""
-    muat_kategori()
-    muat_koleksi()
-    perbarui_statistik_beranda()
+        self.reset_form()
+        self.refresh_categories()
+        self.load_books()
 
+    def select_book(self, book):
+        book_id, judul, penulis, kategori, tahun, pdf_path, cover_path = book
+        self.selected_book_id = book_id
+        self.selected_pdf_source = ""
 
-def aksi_update():
-    if sesi["role"] != "admin":
-        messagebox.showerror("Akses ditolak", "Hanya admin yang boleh mengubah e-book.")
-        return
+        if self.current_user["role"] == "admin":
+            self.judul_var.set(judul)
+            self.penulis_var.set(penulis)
+            self.kategori_var.set(kategori)
+            self.tahun_var.set(tahun)
 
-    id_book = kartu_terpilih["id"]
-    if id_book is None:
-        messagebox.showwarning("Peringatan", "Pilih kartu buku yang ingin diubah terlebih dahulu.")
-        return
+            detail = self.db.get_book_detail(book_id)
+            if detail and len(detail) > 7:
+                self.sinopsis_var.set(detail[7] or "")
 
-    judul = in_judul.get().strip()
-    penulis = in_penulis.get().strip()
-    kategori = in_kategori.get().strip()
-    tahun = in_tahun.get().strip()
-    sumber = pdf_terpilih["path"]
+            if pdf_path and os.path.exists(pdf_path):
+                self.pdf_status_label.config(text=f"Tersimpan: {os.path.basename(pdf_path)}", fg="#2563eb")
+            else:
+                self.pdf_status_label.config(text="Belum ada file PDF", fg="#64748b")
 
-    if not (judul and penulis and kategori):
-        messagebox.showwarning("Peringatan", "Judul, penulis, dan kategori wajib diisi!")
-        return
-    if kategori not in ("Self Improvement", "Novel"):
-        messagebox.showwarning("Peringatan", "Pilih kategori Self Improvement atau Novel.")
-        return
-    if tahun and not tahun.isdigit():
-        messagebox.showwarning("Peringatan", "Tahun harus berupa angka.")
-        return
-    if sumber and not sumber.lower().endswith(".pdf"):
-        messagebox.showwarning("Peringatan", "File harus berformat PDF.")
-        return
+        self.load_books()
 
-    nama_file_lama = data_buku[id_book][5]
-    nama_file_baru = nama_file_lama
+    def select_and_preview(self, book):
+        self.select_book(book)
+        self.open_ebook_preview()
 
-    if sumber:
-        try:
-            os.makedirs(PDF_DIR, exist_ok=True)
-            nama_file_baru = f"{uuid.uuid4().hex[:8]}_{os.path.basename(sumber)}"
-            shutil.copy2(sumber, os.path.join(PDF_DIR, nama_file_baru))
-        except OSError as e:
-            messagebox.showerror("Error File", f"Gagal menyalin PDF baru:\n{e}")
+    def update_book(self):
+        if not self.selected_book_id:
+            messagebox.showinfo("Pilih Buku", "Klik salah satu kartu e-book terlebih dahulu untuk diperbarui.")
             return
 
-    try:
-        ubah_book(
-            id_book,
-            judul,
-            penulis,
-            kategori,
-            int(tahun) if tahun else None,
-            nama_file_baru,
-        )
-    except mysql.connector.Error as e:
-        if sumber and nama_file_baru:
-            try:
-                os.remove(os.path.join(PDF_DIR, nama_file_baru))
-            except OSError:
-                pass
-        messagebox.showerror("Error Database", f"Gagal memperbarui e-book:\n{e}")
-        return
+        judul = self.judul_var.get().strip()
+        penulis = self.penulis_var.get().strip()
+        kategori = self.kategori_var.get().strip()
+        tahun = self.tahun_var.get().strip()
+        sinopsis = self.sinopsis_var.get().strip()
 
-    if sumber and nama_file_lama and nama_file_lama != nama_file_baru:
-        try:
-            os.remove(os.path.join(PDF_DIR, nama_file_lama))
-        except OSError:
-            pass
+        if not judul:
+            messagebox.showwarning("Input Kosong", "Judul buku tidak boleh kosong.")
+            return
 
-    pdf_terpilih["path"] = None
-    lbl_pdf.config(text="Belum ada file PDF", fg=TEKS_ABU)
-    muat_kategori()
-    muat_koleksi(entry_cari.get().strip())
-    perbarui_statistik_beranda()
-    messagebox.showinfo("Berhasil", "Data e-book berhasil diperbarui.")
+        self.db.update_book(self.selected_book_id, judul, penulis, kategori, tahun, sinopsis=sinopsis)
+        if self.selected_pdf_source:
+            pdf_path, cover_path = self.process_pdf_and_cover(self.selected_pdf_source, self.selected_book_id)
+            self.db.update_book_files(self.selected_book_id, pdf_path, cover_path)
 
+        self.reset_form()
+        self.refresh_categories()
+        self.load_books()
 
-def aksi_hapus():
-    if sesi["role"] != "admin":
-        messagebox.showerror("Akses ditolak", "Hanya admin yang boleh menghapus e-book.")
-        return
+    def delete_book(self):
+        if not self.selected_book_id:
+            messagebox.showinfo("Pilih Buku", "Klik kartu e-book yang ingin dihapus terlebih dahulu.")
+            return
 
-    id_book = kartu_terpilih["id"]
-    if id_book is None:
-        messagebox.showwarning("Peringatan", "Pilih dulu e-book yang ingin dihapus.")
-        return
+        if not messagebox.askyesno("Konfirmasi Hapus", "Yakin ingin menghapus e-book terpilih?"):
+            return
 
-    buku = data_buku.get(id_book)
-    nama = f'"{buku[1]}"' if buku else "ini"
-    if not messagebox.askyesno("Konfirmasi", f"Yakin ingin menghapus e-book {nama}?"):
-        return
+        files = self.db.delete_book(self.selected_book_id)
+        for path in files:
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
-    try:
-        nama_file = ambil_file_pdf(id_book)
-        hapus_book(id_book)
-    except mysql.connector.Error as e:
-        messagebox.showerror("Error Database", f"Gagal menghapus:\n{e}")
-        return
+        self.reset_form()
+        self.refresh_categories()
+        self.load_books()
 
-    if nama_file:
-        try:
-            os.remove(os.path.join(PDF_DIR, nama_file))
-        except OSError:
-            pass
-    muat_kategori()
-    muat_koleksi()
-    perbarui_statistik_beranda()
+    def open_selected_pdf(self):
+        if not self.selected_book_id:
+            messagebox.showinfo("Pilih Buku", "Klik salah satu kartu e-book terlebih dahulu.")
+            return
 
+        pdf_path = self.db.get_pdf_path(self.selected_book_id)
+        if not pdf_path or not os.path.exists(pdf_path):
+            messagebox.showwarning("PDF Tidak Ada", "E-book ini belum memiliki file PDF yang diunggah.")
+            return
 
-def buka_pdf():
-    id_book = kartu_terpilih["id"]
-    if id_book is None:
-        messagebox.showwarning("Peringatan", "Pilih dulu e-book yang ingin dibuka.")
-        return
+        if sys.platform.startswith("win"):
+            os.startfile(os.path.abspath(pdf_path))
+        elif sys.platform == "darwin":
+            subprocess.run(["open", pdf_path])
+        else:
+            subprocess.run(["xdg-open", pdf_path])
 
-    try:
-        nama_file = ambil_file_pdf(id_book)
-    except mysql.connector.Error as e:
-        messagebox.showerror("Error Database", str(e))
-        return
-
-    if not nama_file:
-        messagebox.showinfo("Info", "E-book ini belum memiliki file PDF.")
-        return
-
-    path = os.path.join(PDF_DIR, nama_file)
-    if not os.path.exists(path):
-        messagebox.showerror("File hilang", f"File tidak ditemukan:\n{path}")
-        return
-
-    os.startfile(path)
+    def reset_form(self):
+        self.selected_book_id = None
+        self.selected_pdf_source = ""
+        if self.current_user and self.current_user["role"] == "admin":
+            self.judul_var.set("")
+            self.penulis_var.set("")
+            self.kategori_var.set("self improvement")
+            self.tahun_var.set("")
+            self.sinopsis_var.set("")
+            self.pdf_status_label.config(text="Belum ada file PDF", fg="#64748b")
 
 
-def tampil(nama):
-    global halaman_aktif
-    halaman_aktif = nama
-    halaman[nama].tkraise()
-
-    if nama == "Beranda":
-        perbarui_statistik_beranda()
-    elif nama == "Koleksi":
-        atur_akses_koleksi()
-        muat_kategori()
-        muat_koleksi(entry_cari.get().strip())
-
-    for n, b in tombol.items():
-        b.config(
-            bg=BIRU_UTAMA if n == nama else NAVY_GELAP,
-            fg="white" if n == nama else "#cbd5e1",
-        )
-
-
-for nama in menu_list:
-    b = tk.Button(
-        navbar,
-        text=nama,
-        bg=NAVY_GELAP,
-        fg="#cbd5e1",
-        font=("Segoe UI", 10, "bold"),
-        bd=0,
-        padx=18,
-        pady=14,
-        activebackground=BIRU_HOVER,
-        activeforeground="white",
-        cursor="hand2",
-        command=lambda n=nama: tampil(n),
-    )
-    b.pack(side="left", padx=2)
-
-    b.bind(
-        "<Enter>",
-        lambda e, w=b, n=nama: w.config(
-            bg=BIRU_UTAMA if n == halaman_aktif else NAVY_SEDANG, fg="white"
-        ),
-    )
-    b.bind(
-        "<Leave>",
-        lambda e, w=b, n=nama: w.config(
-            bg=BIRU_UTAMA if n == halaman_aktif else NAVY_GELAP,
-            fg="white" if n == halaman_aktif else "#cbd5e1",
-        ),
-    )
-    tombol[nama] = b
-
-btn_cari.config(command=lambda: muat_koleksi(entry_cari.get().strip()))
-btn_buka_pdf.config(command=buka_pdf)
-btn_pilih_pdf.config(command=pilih_pdf)
-btn_tambah_buku.config(command=aksi_tambah)
-btn_update_buku.config(command=aksi_update)
-btn_hapus_buku.config(command=aksi_hapus)
-btn_mulai_baca.config(command=lambda: tampil("Koleksi"))
-entry_cari.bind("<Return>", lambda e: muat_koleksi(entry_cari.get().strip()))
-
-
-# =========================
-# FUNGSI LOGIN / DAFTAR / LOGOUT
-# =========================
-def perbarui_info_user():
-    nama = sesi["nama"] or "User"
-    username = sesi["username"] or "-"
-    role = (sesi["role"] or "user").upper()
-
-    bagian_nama = nama.split()
-    inisial = (
-        "".join(kata[0].upper() for kata in bagian_nama[:2]) if bagian_nama else "?"
-    )
-    canvas_header.itemconfig(avatar_text_id, text=inisial)
-
-    banner_beranda.itemconfig(sapaan_canvas_id, text=f"Selamat datang, {nama}!")
-    lbl_nama_utama.config(text=nama)
-    lbl_nama_val.config(text=nama)
-    lbl_username_val.config(text=f"@{username}")
-
-    if role == "ADMIN":
-        lbl_role_badge.config(text=f"● {role}", bg="#fef2f2", fg=MERAH_HOVER)
-    else:
-        lbl_role_badge.config(text=f"● {role}", bg="#eff6ff", fg=BIRU_HOVER)
-
-
-def proses_login():
-    username = entry_user.get().strip()
-    password = entry_pass.get()
-
-    if not username or not password:
-        messagebox.showwarning("Peringatan", "Username dan password wajib diisi!")
-        return
-
-    try:
-        data = cek_login(username, password)
-    except mysql.connector.Error as e:
-        messagebox.showerror(
-            "Error Database", f"Tidak bisa terhubung ke database:\n{e}"
-        )
-        return
-
-    if data is None:
-        messagebox.showerror("Login Gagal", "Username atau password salah!")
-        return
-
-    sesi.update(
-        id=data["id"],
-        username=data["username"],
-        nama=data["nama_lengkap"],
-        role=data["role"],
-    )
-    entry_user.delete(0, "end")
-    entry_pass.delete(0, "end")
-    perbarui_info_user()
-    app_frame.tkraise()
-    tampil("Beranda")
-
-
-def proses_daftar():
-    nama = reg_nama.get().strip()
-    username = reg_user.get().strip()
-    pw = reg_pass.get()
-    pw2 = reg_pass2.get()
-
-    if not (nama and username and pw and pw2):
-        messagebox.showwarning("Peringatan", "Semua kolom wajib diisi!")
-        return
-    if " " in username:
-        messagebox.showwarning("Peringatan", "Username tidak boleh mengandung spasi.")
-        return
-    if len(pw) < 6:
-        messagebox.showwarning("Peringatan", "Password minimal 6 karakter.")
-        return
-    if pw != pw2:
-        messagebox.showerror("Gagal", "Password dan ulangi password tidak sama.")
-        return
-
-    try:
-        simpan_user(username, nama, pw)
-    except mysql.connector.IntegrityError:
-        messagebox.showerror("Gagal", "Username sudah dipakai. Pilih yang lain.")
-        return
-    except mysql.connector.Error as e:
-        messagebox.showerror("Error Database", f"Gagal menyimpan akun:\n{e}")
-        return
-
-    messagebox.showinfo("Berhasil", "Akun berhasil dibuat. Silakan login.")
-    for e in (reg_nama, reg_user, reg_pass, reg_pass2):
-        e.delete(0, "end")
-    login_frame.tkraise()
-
-
-def logout():
-    if messagebox.askyesno("Logout", "Yakin ingin keluar?"):
-        sesi.update(id=None, username=None, nama=None, role=None)
-        login_frame.tkraise()
-
-
-# =========================
-# HUBUNGKAN AKSI TOMBOL
-# =========================
-btn_login.config(command=proses_login)
-btn_ke_daftar.config(command=lambda: daftar_frame.tkraise())
-entry_pass.bind("<Return>", lambda e: proses_login())
-
-btn_daftar.config(command=proses_daftar)
-btn_ke_login.config(command=lambda: login_frame.tkraise())
-
-# Area Tombol Aksi di bagian bawah kartu Account
-area_aksi = tk.Frame(card_account, bg=BG_KARTU)
-area_aksi.pack(fill="x", padx=32, pady=(14, 16))
-area_aksi.columnconfigure((0, 1), weight=1)
-
-btn_ganti_foto = tk.Button(
-    area_aksi,
-    text="Ganti Foto",
-    font=("Segoe UI", 9, "bold"),
-    pady=9,
-    command=pilih_foto_baru,
-)
-gaya_tombol(btn_ganti_foto, "#e2e8f0", "#cbd5e1", fg=TEKS_GELAP)
-btn_ganti_foto.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-
-btn_logout = tk.Button(
-    area_aksi,
-    text="Keluar dari Akun",
-    font=("Segoe UI", 9, "bold"),
-    pady=9,
-    command=logout,
-)
-gaya_tombol(btn_logout, MERAH_UTAMA, MERAH_HOVER)
-btn_logout.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-
-# =========================
-# MULAI DARI FORM LOGIN
-# =========================
-login_frame.tkraise()
-root.mainloop()
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = EbookLibraryApp(root)
+    root.mainloop()
