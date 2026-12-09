@@ -213,6 +213,22 @@ def tambah_book(judul, penulis, kategori, tahun, file_pdf):
         db.close()
 
 
+def ubah_book(id_book, judul, penulis, kategori, tahun, file_pdf):
+    """Memperbarui data e-book yang dipilih admin."""
+    db = koneksi()
+    cur = db.cursor()
+    try:
+        cur.execute(
+            "UPDATE book SET judul=%s, penulis=%s, kategori=%s, tahun=%s, file_pdf=%s "
+            "WHERE id=%s",
+            (judul, penulis, kategori, tahun, file_pdf, id_book),
+        )
+        db.commit()
+    finally:
+        cur.close()
+        db.close()
+
+
 def ambil_file_pdf(id_book):
     db = koneksi()
     cur = db.cursor()
@@ -707,8 +723,12 @@ in_judul = tk.Entry(
 in_penulis = tk.Entry(
     grid_admin, width=16, bg=INPUT_BG, fg=TEKS_GELAP, font=("Segoe UI", 9), relief="solid", bd=1
 )
-in_kategori = tk.Entry(
-    grid_admin, width=14, bg=INPUT_BG, fg=TEKS_GELAP, font=("Segoe UI", 9), relief="solid", bd=1
+in_kategori = ttk.Combobox(
+    grid_admin,
+    width=16,
+    values=("Self Improvement", "Novel"),
+    state="readonly",
+    font=("Segoe UI", 9),
 )
 in_tahun = tk.Entry(
     grid_admin, width=7, bg=INPUT_BG, fg=TEKS_GELAP, font=("Segoe UI", 9), relief="solid", bd=1
@@ -742,11 +762,17 @@ btn_tambah_buku = tk.Button(
 gaya_tombol(btn_tambah_buku, HIJAU_UTAMA, HIJAU_HOVER)
 btn_tambah_buku.grid(row=1, column=4, padx=6)
 
+btn_update_buku = tk.Button(
+    grid_admin, text="✏ Update Buku", font=("Segoe UI", 9, "bold"), padx=12, pady=4
+)
+gaya_tombol(btn_update_buku, BIRU_UTAMA, BIRU_HOVER)
+btn_update_buku.grid(row=2, column=4, padx=6, sticky="w")
+
 btn_hapus_buku = tk.Button(
     grid_admin, text="🗑 Hapus Terpilih", font=("Segoe UI", 9, "bold"), padx=12, pady=4
 )
 gaya_tombol(btn_hapus_buku, MERAH_UTAMA, MERAH_HOVER)
-btn_hapus_buku.grid(row=1, column=5, padx=4)
+btn_hapus_buku.grid(row=2, column=5, padx=4, sticky="w")
 
 # =========================================================
 # ----- HALAMAN ACCOUNT (FOTO PROFIL + DESAIN ELEGAN) -----
@@ -933,6 +959,20 @@ def pilih_kartu(id_book):
         kartu = kartu_by_id.get(id_lama)
         if kartu is not None:
             kartu.config(highlightbackground=warna_border(id_lama))
+
+    # Jika admin memilih kartu, data buku otomatis masuk ke form untuk diedit.
+    if sesi["role"] == "admin" and id_book in data_buku:
+        buku = data_buku[id_book]
+        for widget, nilai in zip(
+            (in_judul, in_penulis, in_tahun),
+            (buku[1], buku[2], buku[4]),
+        ):
+            widget.delete(0, "end")
+            widget.insert(0, "" if nilai is None else str(nilai))
+
+        in_kategori.set(buku[3] or "")
+        pdf_terpilih["path"] = None
+        lbl_pdf.config(text="PDF lama dipertahankan jika tidak memilih PDF baru", fg=TEKS_ABU)
 
 
 def buat_kartu(buku):
@@ -1181,6 +1221,9 @@ def aksi_tambah():
             "Peringatan", "Judul, penulis, dan kategori wajib diisi!"
         )
         return
+    if kategori not in ("Self Improvement", "Novel"):
+        messagebox.showwarning("Peringatan", "Pilih kategori Self Improvement atau Novel.")
+        return
     if tahun and not tahun.isdigit():
         messagebox.showwarning("Peringatan", "Tahun harus berupa angka.")
         return
@@ -1211,14 +1254,89 @@ def aksi_tambah():
         messagebox.showerror("Error Database", f"Gagal menambah e-book:\n{e}")
         return
 
-    for e in (in_judul, in_penulis, in_kategori, in_tahun):
+    for e in (in_judul, in_penulis, in_tahun):
         e.delete(0, "end")
+    in_kategori.set("")
+    kartu_terpilih["id"] = None
     pdf_terpilih["path"] = None
     lbl_pdf.config(text="Belum ada file PDF", fg=TEKS_ABU)
     kategori_aktif["nilai"] = ""
     muat_kategori()
     muat_koleksi()
     perbarui_statistik_beranda()
+
+
+def aksi_update():
+    if sesi["role"] != "admin":
+        messagebox.showerror("Akses ditolak", "Hanya admin yang boleh mengubah e-book.")
+        return
+
+    id_book = kartu_terpilih["id"]
+    if id_book is None:
+        messagebox.showwarning("Peringatan", "Pilih kartu buku yang ingin diubah terlebih dahulu.")
+        return
+
+    judul = in_judul.get().strip()
+    penulis = in_penulis.get().strip()
+    kategori = in_kategori.get().strip()
+    tahun = in_tahun.get().strip()
+    sumber = pdf_terpilih["path"]
+
+    if not (judul and penulis and kategori):
+        messagebox.showwarning("Peringatan", "Judul, penulis, dan kategori wajib diisi!")
+        return
+    if kategori not in ("Self Improvement", "Novel"):
+        messagebox.showwarning("Peringatan", "Pilih kategori Self Improvement atau Novel.")
+        return
+    if tahun and not tahun.isdigit():
+        messagebox.showwarning("Peringatan", "Tahun harus berupa angka.")
+        return
+    if sumber and not sumber.lower().endswith(".pdf"):
+        messagebox.showwarning("Peringatan", "File harus berformat PDF.")
+        return
+
+    nama_file_lama = data_buku[id_book][5]
+    nama_file_baru = nama_file_lama
+
+    if sumber:
+        try:
+            os.makedirs(PDF_DIR, exist_ok=True)
+            nama_file_baru = f"{uuid.uuid4().hex[:8]}_{os.path.basename(sumber)}"
+            shutil.copy2(sumber, os.path.join(PDF_DIR, nama_file_baru))
+        except OSError as e:
+            messagebox.showerror("Error File", f"Gagal menyalin PDF baru:\n{e}")
+            return
+
+    try:
+        ubah_book(
+            id_book,
+            judul,
+            penulis,
+            kategori,
+            int(tahun) if tahun else None,
+            nama_file_baru,
+        )
+    except mysql.connector.Error as e:
+        if sumber and nama_file_baru:
+            try:
+                os.remove(os.path.join(PDF_DIR, nama_file_baru))
+            except OSError:
+                pass
+        messagebox.showerror("Error Database", f"Gagal memperbarui e-book:\n{e}")
+        return
+
+    if sumber and nama_file_lama and nama_file_lama != nama_file_baru:
+        try:
+            os.remove(os.path.join(PDF_DIR, nama_file_lama))
+        except OSError:
+            pass
+
+    pdf_terpilih["path"] = None
+    lbl_pdf.config(text="Belum ada file PDF", fg=TEKS_ABU)
+    muat_kategori()
+    muat_koleksi(entry_cari.get().strip())
+    perbarui_statistik_beranda()
+    messagebox.showinfo("Berhasil", "Data e-book berhasil diperbarui.")
 
 
 def aksi_hapus():
@@ -1332,6 +1450,7 @@ btn_cari.config(command=lambda: muat_koleksi(entry_cari.get().strip()))
 btn_buka_pdf.config(command=buka_pdf)
 btn_pilih_pdf.config(command=pilih_pdf)
 btn_tambah_buku.config(command=aksi_tambah)
+btn_update_buku.config(command=aksi_update)
 btn_hapus_buku.config(command=aksi_hapus)
 btn_mulai_baca.config(command=lambda: tampil("Koleksi"))
 entry_cari.bind("<Return>", lambda e: muat_koleksi(entry_cari.get().strip()))
