@@ -1043,17 +1043,59 @@ class EbookLibraryApp:
         for w in self.cat_filter_frame.winfo_children():
             w.destroy()
 
-        for cat in self.db.get_categories():
-            active = (cat == self.active_category)
-            tk.Button(
-                self.cat_filter_frame,
-                text=cat,
-                bg="#1d4ed8" if active else "#f1f5f9",
-                fg="white" if active else "#334155",
-                font=("Segoe UI", 8, "bold"),
-                bd=0, padx=12, pady=4, cursor="hand2",
+        tk.Label(
+            self.cat_filter_frame, text="Kategori:", bg="white", fg="#475569",
+            font=("Segoe UI", 9, "bold")
+        ).pack(side="left", padx=(0, 8))
+
+        # Pastikan pilihan 'Semua', 'novel', dan 'self improvement' selalu ada + kategori lain dari database
+        db_cats = self.db.get_categories() if hasattr(self.db, "get_categories") else []
+        ordered_cats = ["Semua", "novel", "self improvement"]
+        for c in db_cats:
+            if c and c not in ordered_cats:
+                ordered_cats.append(c)
+
+        cat_menu = tk.Menu(
+            self.cat_filter_frame,
+            tearoff=0,
+            bg="white",
+            fg="#0f172a",
+            activebackground="#2563eb",
+            activeforeground="white",
+            font=("Segoe UI", 9),
+            bd=1
+        )
+        for cat in ordered_cats:
+            prefix = "✓  " if cat == self.active_category else "     "
+            cat_menu.add_command(
+                label=f"{prefix}{cat}",
                 command=lambda c=cat: self.set_category_filter(c)
-            ).pack(side="left", padx=(0, 6))
+            )
+
+        dropdown_btn = tk.Button(
+            self.cat_filter_frame,
+            text=f"{self.active_category}   ▼",
+            bg="#1d4ed8",
+            fg="white",
+            activebackground="#1e40af",
+            activeforeground="white",
+            font=("Segoe UI", 9, "bold"),
+            bd=0,
+            padx=14,
+            pady=4,
+            cursor="hand2"
+        )
+        dropdown_btn.pack(side="left")
+
+        def open_dropdown():
+            x = dropdown_btn.winfo_rootx()
+            y = dropdown_btn.winfo_rooty() + dropdown_btn.winfo_height() + 2
+            try:
+                cat_menu.tk_popup(x, y)
+            finally:
+                cat_menu.grab_release()
+
+        dropdown_btn.config(command=open_dropdown)
 
     def set_category_filter(self, category):
         self.active_category = category
