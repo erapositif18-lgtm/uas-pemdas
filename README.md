@@ -88,4 +88,4 @@ commit juga file PDF-nya di `pdf_book/`.
 
 ## Anggota Tim
 
-- (ubah) Nama - username GitHub
+- (ubah) Nama 
