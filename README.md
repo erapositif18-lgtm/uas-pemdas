@@ -1,75 +1,64 @@
-# UAS Pemdas - Aplikasi E-Book (Python + MySQL)
+# UAS Pemdas - Aplikasi E-Book (Python + SQLite)
 
-Aplikasi koleksi e-book berbasis Python yang terhubung ke database MySQL (XAMPP).
-Pengguna login dengan role **admin** atau **user**. Admin dapat menambah data buku
-beserta file PDF-nya.
+Aplikasi koleksi e-book berbasis Python (Tkinter) yang terhubung ke database SQLite (`ebook_library.db`).
+Pengguna dapat melakukan registrasi maupun login dengan role **admin** atau **user**. Admin dapat
+menambah, memperbarui, dan menghapus data buku beserta file PDF-nya, sedangkan aplikasi otomatis
+merender sampul halaman pertama PDF dan menyediakan pratinjau isi e-book.
 
 ## Isi Repository
 
-```
+```text
 uas-pemdas/
-├── book.py              # program utama
-├── book_admin.py        # (ubah) fitur admin
-├── database/
-│   └── db_book.sql      # struktur dan data awal database
-├── pdf_book/            # kumpulan file PDF e-book
-├── requirements.txt     # daftar library Python
+├── app.py               # program utama (GUI Tkinter & fitur admin/user)
+├── database.py          # koneksi, inisialisasi tabel, dan query SQLite
+├── ebook_library.db     # file database SQLite
+├── uploads_pdf/         # kumpulan file PDF e-book
+├── covers/              # gambar sampul hasil ekstrak halaman pertama PDF
+├── requirement.txt      # daftar library Python
 └── README.md
 ```
 
 ## Prasyarat
 
 - Python 3.10 atau lebih baru
-- XAMPP (modul **Apache** dan **MySQL**)
 - Git
 
 ## Cara Instalasi
 
 ### 1. Clone repository
 ```bash
-git clone https://github.com/erapositif18-lgtm/uas-pemdas.git
+git clone [https://github.com/prioahmad52-afk/uas-pemdas.git](https://github.com/prioahmad52-afk/uas-pemdas.git)
 cd uas-pemdas
 ```
 
 ### 2. Install library
 ```bash
-pip install -r requirements.txt
+pip install -r requirement.txt
 ```
+*(Atau install manual jika diperlukan: `pip install pymupdf pillow`)*
 
 ### 3. Siapkan database
-1. Buka XAMPP, lalu **Start** modul **Apache** dan **MySQL**.
-2. Buka `http://localhost/phpmyadmin`.
-3. Klik **New**, buat database bernama `db_book`.
-4. Pilih database `db_book`, buka tab **Import**, pilih file `database/db_book.sql`, lalu klik **Import**.
+Database menggunakan **SQLite** (`ebook_library.db`) sehingga tidak memerlukan server tambahan seperti XAMPP.
+File database dan tabel awal otomatis dibuat/disiapkan oleh `database.py` saat aplikasi pertama kali dijalankan.
 
-### 4. Atur koneksi database
-Buka `book.py` dan pastikan pengaturan koneksi sesuai XAMPP kamu:
-
-```python
-host="localhost"
-user="root"
-password=""          # kosong untuk XAMPP default
-database="db_book"
-```
-
-### 5. Jalankan program
+### 4. Jalankan program
 ```bash
-python book.py
+python app.py
 ```
 
 ## Akun Contoh
 
 | Role  | Username | Password |
 |-------|----------|----------|
-| admin | (ubah)   | (ubah)   |
-| user  | (ubah)   | (ubah)   |
+| admin | admin    | admin123 |
+| user  | user     | user123  |
 
 ## Struktur Database
 
-**users**: `id`, `username`, `password`, `nama_lengkap`, `role`
-**book**: `id`, `judul`, `penulis`, `kategori`, `tahun`, `file_pdf`
+**users**: `id`, `nama`, `username`, `password`, `role`
+**ebooks**: `id`, `judul`, `penulis`, `kategori`, `tahun`, `pdf_path`, `cover_path`, `sinopsis`, `highlight`
 
-File PDF disimpan di folder `pdf_book/`, sedangkan nama filenya dicatat di kolom `file_pdf`.
+File PDF disimpan di folder `uploads_pdf/` dan gambar sampulnya di folder `covers/`, sedangkan lokasi filenya dicatat pada kolom `pdf_path` dan `cover_path`.
 
 ## Alur Kerja Tim
 
@@ -81,11 +70,9 @@ git commit -m "Jelaskan perubahan"
 git push
 ```
 
-**Penting:** database MySQL bersifat lokal di tiap laptop. Jika ada perubahan data
-atau struktur tabel, ekspor ulang database dari phpMyAdmin ke `database/db_book.sql`,
-commit, lalu anggota lain `git pull` dan impor ulang. Jika menambah buku baru,
-commit juga file PDF-nya di `pdf_book/`.
+**Penting:** database SQLite tersimpan langsung di file `ebook_library.db`. Jika ada perubahan data
+buku, akun, atau struktur tabel, pastikan `ebook_library.db` beserta file baru di folder `uploads_pdf/`
+dan `covers/` ikut di-commit dan push, lalu anggota lain cukup menjalankan `git pull`.
 
 ## Anggota Tim
-
-- (ubah) Nama 
+- (ubah) Nama - username GitHub
